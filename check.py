@@ -18,6 +18,7 @@ GEMINI_MODEL = "gemini-3.8-flash"
 ANTHROPIC_MODEL = "claude-haiku-5-5"
 USE_GEMINI = False     # set to True to include Gemini in the checks
 USE_ANTHROPIC = True   # set to False to leave Anthropic out
+RUNS_PER_QUESTION = 3  # AI answers vary, so ask each question this many times per platform
 
 GEMINI_RETRIES = 3        # extra tries after a 503 or a timeout
 GEMINI_RETRY_WAIT = 10    # seconds between tries
@@ -132,58 +133,82 @@ if __name__ == "__main__":
     if USE_ANTHROPIC:
         platforms.append(("Anthropic", ask_anthropic))
 
-    # 1. One record per question and platform.
+    # 1. One record per question, platform and run.
     records = []
     for question in questions:
         print(f"\nQUESTION: {question}")
         for name, ask in platforms:
-            record = {
-                "question": question,
-                "platform": name,
-                "answer": None,
-                "brands": [],
-                "position": None,
-                "error": None,
-            }
-            try:
-                record["answer"] = ask(question)
-                record["brands"] = extract_brands(record["answer"])
-                record["position"] = position_of(brand, record["brands"])
-                pos = record["position"]
-                result = f"Named you #{pos}" if pos else "Not named"
-            except Exception as e:
-                record["error"] = f"{type(e).__name__}: {e}"
-                result = f"Error: {record['error']}"
-            records.append(record)
-            print(f"  {name}: {result}")
+            results = []
+            for run in range(1, RUNS_PER_QUESTION + 1):
+                record = {
+                    "question": question,
+                    "platform": name,
+                    "run": run,
+                    "answer": None,
+                    "brands": [],
+                    "position": None,
+                    "error": None,
+                }
+                try:
+                    record["answer"] = ask(question)
+                    record["brands"] = extract_brands(record["answer"])
+                    record["position"] = position_of(brand, record["brands"])
+                    pos = record["position"]
+                    results.append(f"#{pos}" if pos else "-")
+                except Exception as e:
+                    record["error"] = f"{type(e).__name__}: {e}"
+                    results.append("error")
+                records.append(record)
+            print(f"  {name}: runs [{', '.join(results)}]")
 
-    # 2. Summary. Answers with an error don't count.
+    # 2. Summary. Runs with an error don't count.
+    def tally(rs):
+        ok = [r for r in rs if r["error"] is None]
+        hits = [r for r in ok if r["position"] is not None]
+        return {"named": len(hits), "answers": len(ok), "failed": len(rs) - len(ok),
+                "best_position": min((r["position"] for r in hits), default=None)}
+
     succeeded = [r for r in records if r["error"] is None]
     named = [r for r in succeeded if r["position"] is not None]
     total = len(succeeded)
     percent = round(100 * len(named) / total, 1) if total else 0.0
-    per_platform = {}
-    for name, _ in platforms:
-        ok = [r for r in succeeded if r["platform"] == name]
-        hits = [r for r in ok if r["position"] is not None]
-        per_platform[name] = {"named": len(hits), "answers": len(ok)}
+    per_platform = {name: tally([r for r in records if r["platform"] == name])
+                    for name, _ in platforms}
+    per_question = [
+        {"question": q,
+         **tally([r for r in records if r["question"] == q]),
+         "per_platform": {name: tally([r for r in records
+                                       if r["question"] == q and r["platform"] == name])
+                          for name, _ in platforms}}
+        for q in questions
+    ]
 
     summary = {
+        "runs_per_question": RUNS_PER_QUESTION,
         "answers_succeeded": total,
         "answers_failed": len(records) - total,
         "answers_named": len(named),
         "percent_named": percent,
         "named_first": sum(1 for r in named if r["position"] == 1),
         "per_platform": per_platform,
+        "per_question": per_question,
     }
 
-    print(f"\n=== SUMMARY for {brand} ===")
+    def runs_text(t):
+        s = f"{t['named']} of {t['answers']}"
+        return s + (f" ({t['failed']} failed)" if t["failed"] else "")
+
+    print(f"\n=== SUMMARY for {brand} ({RUNS_PER_QUESTION} runs per question) ===")
     print(f"Answers that succeeded: {total}"
           + (f" ({summary['answers_failed']} failed)" if summary["answers_failed"] else ""))
     print(f"Named in {len(named)} of {total} answers ({percent}%)")
     print(f"Named first: {summary['named_first']} time(s)")
     print("Per platform: " + ", ".join(
-        f"{n} {p['named']}/{p['answers']}" for n, p in per_platform.items()))
+        f"{n} {p['named']}/{p['answers']} runs" for n, p in per_platform.items()))
+    print("Per question:")
+    for pq in per_question:
+        print(f"  {runs_text(pq)} - {pq['question']}")
+        print("      " + ", ".join(f"{n} {runs_text(t)}" for n, t in pq["per_platform"].items()))
 
     # 3. Save everything for reuse.
     results_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results.json")

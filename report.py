@@ -122,6 +122,10 @@ TEMPLATE = r"""<!DOCTYPE html>
   details .answer h3 { margin: 0 0 6px; font-size: 13px; color: var(--muted); }
   details .answer pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 14px; }
   .empty { color: var(--muted); }
+  #answers .panel { overflow-x: auto; }  /* narrow screens: scroll the table, not the page */
+  .cell-note { font-size: 12px; font-weight: 400; color: var(--muted); margin-top: 2px; }
+  details .run { margin-top: 12px; }
+  details .run h4 { margin: 0 0 4px; font-size: 14px; }
 
   /* Header buttons */
   .actions { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
@@ -565,29 +569,58 @@ TEMPLATE = r"""<!DOCTYPE html>
     const questions = [];
     for (const r of data.records) if (!questions.includes(r.question)) questions.push(r.question);
 
+    // Older results.json files have no run numbers: treat each record as run 1.
+    const runOf = r => r.run || 1;
+
     for (const q of questions) {
+      const qRecs = data.records.filter(r => r.question === q);
       const tr = el("tr", "q");
       tr.append(el("td", null, q));
-      const recs = platforms.map(p => data.records.find(r => r.question === q && r.platform === p));
-      for (const r of recs) {
-        if (!r || r.error) tr.append(el("td", "noanswer", "Didn't answer"));
-        else if (r.position) tr.append(el("td", "named", `Named you #${r.position}`));
-        else tr.append(el("td", "notnamed", "Not named"));
+
+      // One cell per platform: in how many of its runs the brand was named.
+      for (const p of platforms) {
+        const runs = qRecs.filter(r => r.platform === p);
+        const ok = runs.filter(r => !r.error);
+        const hits = ok.filter(r => r.position);
+        const failed = runs.length - ok.length;
+        if (!ok.length) {
+          tr.append(el("td", "noanswer", "Didn't answer"));
+          continue;
+        }
+        const td = el("td", hits.length ? "named" : "notnamed",
+          `Named in ${hits.length} of ${ok.length} run${ok.length === 1 ? "" : "s"}`);
+        if (hits.length) {
+          const best = Math.min(...hits.map(r => r.position));
+          td.append(el("div", "cell-note", `Best position #${best}`));
+        }
+        if (failed) td.append(el("div", "cell-note noanswer", `${failed} didn't answer`));
+        tr.append(td);
       }
       rows.append(tr);
 
+      // Full answers, grouped by run, then by platform.
+      const runNumbers = [...new Set(qRecs.map(runOf))].sort((a, b) => a - b);
       const more = el("tr", "more");
       const td = el("td");
       td.colSpan = platforms.length + 1;
       const det = el("details");
-      det.append(el("summary", null, "Read the whole answer"));
-      recs.forEach((r, i) => {
-        const box = el("div", "answer");
-        box.append(el("h3", null, platforms[i]));
-        if (r && r.answer) box.append(answerBlock(r.answer));
-        else box.append(el("p", "empty", r && r.error ? "Error: " + r.error : "No answer."));
-        det.append(box);
-      });
+      det.append(el("summary", null,
+        runNumbers.length > 1 ? `Read the whole answers (${runNumbers.length} runs)` : "Read the whole answer"));
+      for (const n of runNumbers) {
+        const group = el("div", "run");
+        if (runNumbers.length > 1) group.append(el("h4", null, `Run ${n}`));
+        for (const p of platforms) {
+          const r = qRecs.find(x => x.platform === p && runOf(x) === n);
+          const box = el("div", "answer");
+          const label = !r || r.error ? "didn't answer"
+                      : r.position ? `named you #${r.position}` : "not named";
+          box.append(el("h3", null, `${p} · ${label}`));
+          if (r && r.answer) box.append(answerBlock(r.answer));
+          else box.append(el("p", "empty", r && r.error ? "Error: " + r.error : "No answer."));
+          group.append(box);
+        }
+        det.append(group);
+      }
       td.append(det);
       more.append(td);
       rows.append(more);
