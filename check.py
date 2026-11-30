@@ -1,9 +1,10 @@
-import os, json
+import os, json, time
 from datetime import datetime
 from dotenv import load_dotenv
 from openai import OpenAI
 from google import genai
-from google.genai import types
+from google.genai import types, errors as genai_errors
+import anthropic
 
 load_dotenv()
 openai_client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
@@ -14,7 +15,19 @@ gemini_client = genai.Client(
 
 OPENAI_MODEL = "gpt-4o-mini"
 GEMINI_MODEL = "gemini-3.8-flash"
-USE_GEMINI = False  # set to True to include Gemini in the checks
+ANTHROPIC_MODEL = "claude-haiku-5-5"
+USE_GEMINI = False     # set to True to include Gemini in the checks
+USE_ANTHROPIC = True   # set to False to leave Anthropic out
+
+GEMINI_RETRIES = 3        # extra tries after a 503 or a timeout
+GEMINI_RETRY_WAIT = 10    # seconds between tries
+
+# Only create the Anthropic client when it's used, so a missing key doesn't
+# stop OpenAI-only runs. 60 s timeout, no automatic SDK retries.
+anthropic_client = (
+    anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"), timeout=60.0, max_retries=0)
+    if USE_ANTHROPIC else None
+)
 
 def ask_openai(question):
     r = openai_client.responses.create(
@@ -24,12 +37,60 @@ def ask_openai(question):
     )
     return r.output_text
 
+def _gemini_should_retry(e):
+    """True for a 503 (overloaded), a 504 deadline, or a client-side timeout."""
+    if isinstance(e, genai_errors.APIError) and e.code in (503, 504):
+        return True
+    while e is not None:  # timeouts can be wrapped in other exceptions
+        if "timeout" in type(e).__name__.lower():
+            return True
+        e = e.__cause__ or e.__context__
+    return False
+
 def ask_gemini(question):
-    r = gemini_client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=question,
-    )
-    return r.text
+    for attempt in range(1 + GEMINI_RETRIES):
+        try:
+            r = gemini_client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=question,
+            )
+            return r.text
+        except Exception as e:
+            if attempt == GEMINI_RETRIES or not _gemini_should_retry(e):
+                raise  # reported by the question loop, which moves on
+            print(f"    Gemini: {type(e).__name__}, retrying in {GEMINI_RETRY_WAIT}s "
+                  f"(try {attempt + 2} of {1 + GEMINI_RETRIES})")
+            time.sleep(GEMINI_RETRY_WAIT)
+
+# Anthropic's server-side web search tool (runs on Anthropic's servers; billed
+# per search). web_search_20250305 is the version the docs list as compatible
+# with every model that supports web search.
+ANTHROPIC_WEB_SEARCH = {"type": "web_search_20250305", "name": "web_search", "max_uses": 5}
+
+def ask_anthropic(question):
+    messages = [{"role": "user", "content": question}]
+    for _ in range(3):  # a long search turn may pause; continue it at most twice
+        r = anthropic_client.messages.create(
+            model=ANTHROPIC_MODEL,
+            max_tokens=4096,
+            tools=[ANTHROPIC_WEB_SEARCH],
+            messages=messages,
+        )
+        if r.stop_reason != "pause_turn":
+            break
+        # Send the paused turn back unchanged so Claude can carry on.
+        so_far = messages[1]["content"] if len(messages) > 1 else []
+        messages = [messages[0], {"role": "assistant", "content": list(so_far) + list(r.content)}]
+    if r.stop_reason == "refusal":
+        raise RuntimeError("Claude declined to answer this question")
+
+    # The answer is built only from the model's text blocks. Search queries
+    # (server_tool_use) and search results (web_search_tool_result) are skipped,
+    # and so is narration written before the last search ("I'll search for...").
+    blocks = list(r.content)
+    last_search = max((i for i, b in enumerate(blocks)
+                       if b.type in ("server_tool_use", "web_search_tool_result")), default=-1)
+    return "".join(b.text for b in blocks[last_search + 1:] if b.type == "text")
 
 def extract_brands(answer):
     r = openai_client.chat.completions.create(
@@ -68,6 +129,8 @@ if __name__ == "__main__":
     platforms = [("OpenAI", ask_openai)]
     if USE_GEMINI:
         platforms.append(("Gemini", ask_gemini))
+    if USE_ANTHROPIC:
+        platforms.append(("Anthropic", ask_anthropic))
 
     # 1. One record per question and platform.
     records = []

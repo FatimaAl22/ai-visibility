@@ -197,7 +197,18 @@ TEMPLATE = r"""<!DOCTYPE html>
     if (text !== undefined) e.textContent = text;
     return e;
   };
-  const platforms = Object.keys(s.per_platform);
+  // Every platform in results.json gets a column and a tally box: those in the
+  // summary, plus any that appear only in the records.
+  const platforms = [...new Set([
+    ...Object.keys(s.per_platform),
+    ...data.records.map(r => r.platform),
+  ])];
+  for (const p of platforms) {
+    if (!s.per_platform[p]) {
+      const ok = data.records.filter(r => r.platform === p && !r.error);
+      s.per_platform[p] = { named: ok.filter(r => r.position).length, answers: ok.length };
+    }
+  }
 
   // ---------- Header ----------
   document.getElementById("brand").textContent = data.brand;

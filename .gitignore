@@ -10,3 +10,5 @@ __pycache__/
 results.json
 report.html
 score-*.png
+
+.claude/
