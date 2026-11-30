@@ -1,0 +1,610 @@
+"""Read results.json and write a self-contained report.html (no external files,
+except the brand's own favicon, loaded from Google's favicon service)."""
+import json
+import os
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RESULTS_FILE = os.path.join(HERE, "results.json")
+REPORT_FILE = os.path.join(HERE, "report.html")
+
+TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI visibility report</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #181b22; --line: #2a2f3a;
+    --text: #e6e8ec; --muted: #9aa1ad;
+    --good: #4ade80; --bad: #f87171; --warn: #fbbf24; --accent: #60a5fa;
+    --nav-h: 56px;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 0 20px; }
+
+  /* Header */
+  header { padding-top: 32px; padding-bottom: 20px; display: flex; align-items: center; gap: 16px; }
+  .logo {
+    width: 56px; height: 56px; flex: none; border-radius: 50%;
+    background: var(--panel); border: 1px solid var(--line);
+    display: grid; place-items: center; overflow: hidden;
+  }
+  .logo img { width: 36px; height: 36px; object-fit: contain; }
+  .logo .letter { font-size: 24px; font-weight: 700; color: var(--accent); }
+  header h1 { margin: 0; font-size: 28px; }
+  header p { margin: 2px 0 0; color: var(--muted); }
+  header a { color: var(--muted); }
+
+  /* Sticky navigation bar */
+  nav.toc {
+    position: sticky; top: 0; z-index: 10;
+    background: rgba(15, 17, 21, 0.94); backdrop-filter: blur(6px);
+    border-bottom: 1px solid var(--line);
+  }
+  nav.toc .wrap { display: flex; align-items: center; gap: 8px; height: var(--nav-h); }
+  nav.toc .label {
+    flex: none; color: var(--muted); font-size: 12px;
+    text-transform: uppercase; letter-spacing: .06em; margin-right: 4px;
+  }
+  .arrow {
+    flex: none; width: 30px; height: 30px; border-radius: 50%;
+    border: 1px solid var(--line); background: var(--panel); color: var(--text);
+    font-size: 16px; line-height: 1; cursor: pointer;
+  }
+  .arrow:hover:not(:disabled) { border-color: var(--accent); }
+  .arrow:disabled { opacity: .3; cursor: default; }
+  .track {
+    flex: 1; min-width: 0; display: flex; gap: 6px; overflow-x: auto;
+    scroll-behavior: smooth; scrollbar-width: none;
+  }
+  .track::-webkit-scrollbar { display: none; }
+  .track a {
+    flex: none; white-space: nowrap; padding: 6px 12px; border-radius: 999px;
+    color: var(--muted); text-decoration: none; font-size: 14px;
+    border: 1px solid transparent;
+  }
+  .track a:hover { color: var(--text); }
+  .track a.active { color: var(--text); background: var(--panel); border-color: var(--accent); }
+
+  /* Sections */
+  main { padding-bottom: 64px; }
+  section.block { scroll-margin-top: calc(var(--nav-h) + 16px); padding-top: 32px; }
+  section.block > h2 { font-size: 20px; margin: 0 0 12px; }
+  .panel {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 12px; padding: 20px;
+  }
+  .soon { color: var(--muted); margin: 0; }
+
+  /* Score */
+  .score { display: flex; align-items: center; gap: 28px; flex-wrap: wrap; }
+  .ring { position: relative; width: 140px; height: 140px; flex: none; }
+  .ring svg { transform: rotate(-90deg); }
+  .ring .pct { position: absolute; inset: 0; display: grid; place-items: center; font-size: 30px; font-weight: 700; }
+  .score .big { font-size: 20px; font-weight: 600; margin: 0; }
+  .score .small { color: var(--muted); margin: 6px 0 0; }
+  .tallies { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 16px; }
+  .tally { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 18px; min-width: 130px; }
+  .tally .name { color: var(--muted); font-size: 13px; }
+  .tally .num { font-size: 22px; font-weight: 700; }
+
+  /* What a customer saw */
+  .chat { display: flex; flex-direction: column; gap: 12px; }
+  .bubble { padding: 12px 16px; border-radius: 14px; max-width: 85%; }
+  .bubble.user { align-self: flex-end; background: #1e3a5f; border-bottom-right-radius: 4px; }
+  .bubble.ai { align-self: flex-start; background: var(--bg); border: 1px solid var(--line); border-bottom-left-radius: 4px; }
+  .bubble .who { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .bubble pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 14px; }
+  .bubble.ai pre { max-height: 360px; overflow: auto; }
+  pre.md a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+  pre.md strong { font-weight: 700; }
+  .verdict { margin: 14px 0 0; font-weight: 600; }
+
+  /* Every answer table */
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 10px 8px; vertical-align: top; }
+  thead th { color: var(--muted); font-weight: 500; border-bottom: 1px solid var(--line); }
+  tr.q td { border-top: 1px solid var(--line); }
+  tr.q:first-child td { border-top: none; }
+  tr.more td { padding-top: 0; }
+  .named { color: var(--good); font-weight: 600; }
+  .notnamed { color: var(--bad); }
+  .noanswer { color: var(--warn); }
+  details summary { cursor: pointer; color: var(--accent); font-size: 13px; }
+  details .answer { margin: 10px 0 4px; padding: 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); }
+  details .answer h3 { margin: 0 0 6px; font-size: 13px; color: var(--muted); }
+  details .answer pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 14px; }
+  .empty { color: var(--muted); }
+
+  /* Header buttons */
+  .actions { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+  .btn {
+    padding: 8px 14px; border-radius: 8px; cursor: pointer; font: inherit; font-size: 14px;
+    background: var(--panel); color: var(--text); border: 1px solid var(--line);
+  }
+  .btn:hover { border-color: var(--accent); }
+
+  /* Printing / "Download PDF" */
+  @media print {
+    @page { margin: 14mm; }
+    html { scroll-behavior: auto; }
+    body { background: #fff; color: #111; font-size: 12pt; }
+    .wrap { max-width: none; padding: 0; }
+    nav.toc, .actions, details summary { display: none !important; }
+    header { padding-top: 0; }
+    header p, header a, .score .small, .tally .name, thead th,
+    .bubble .who, details .answer h3, .soon, .empty { color: #555; }
+    .logo, .panel, .tally, details .answer, .bubble.ai {
+      background: #fff; border-color: #ccc;
+    }
+    .bubble.user { background: #eef3fb; color: #111; }
+    .bubble.ai pre { max-height: none; overflow: visible; }
+    .ring circle:first-child { stroke: #e5e7eb; }
+    .named { color: #15803d; }
+    .notnamed { color: #b91c1c; }
+    .noanswer { color: #a16207; }
+    section.block { padding-top: 18px; }
+    section.coming-soon { display: none; }
+    pre.md a { color: #1d4ed8; }
+    section.block > h2 { break-after: avoid; }
+    .score, .tally { break-inside: avoid; }
+    /* Long answers flow across pages. Only keep each question row whole and
+       attached to the answer under it, and the customer's question with the reply. */
+    tr.q { break-inside: avoid; break-after: avoid; }
+    .bubble.user { break-inside: avoid; break-after: avoid; }
+    * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  }
+</style>
+</head>
+<body>
+<header class="wrap">
+  <div class="logo" id="logo"></div>
+  <div>
+    <h1 id="brand"></h1>
+    <p id="date"></p>
+  </div>
+  <div class="actions">
+    <button class="btn" id="btn-pdf" type="button">Download PDF</button>
+    <button class="btn" id="btn-img" type="button">Save score image</button>
+  </div>
+</header>
+
+<nav class="toc" aria-label="In this report">
+  <div class="wrap">
+    <span class="label">In this report</span>
+    <button class="arrow" id="nav-left" aria-label="Scroll left">&#8249;</button>
+    <div class="track" id="track"></div>
+    <button class="arrow" id="nav-right" aria-label="Scroll right">&#8250;</button>
+  </div>
+</nav>
+
+<main class="wrap" id="sections"></main>
+
+<script id="data" type="application/json">__DATA__</script>
+<script>
+  const data = JSON.parse(document.getElementById("data").textContent);
+  const s = data.summary;
+  const el = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  };
+  const platforms = Object.keys(s.per_platform);
+
+  // ---------- Header ----------
+  document.getElementById("brand").textContent = data.brand;
+  const d = new Date(data.date);
+  const dateP = document.getElementById("date");
+  dateP.textContent = "Checked on " +
+    (isNaN(d) ? data.date : d.toLocaleString(undefined, { dateStyle: "long", timeStyle: "short" }));
+  if (data.website) {
+    dateP.append(" · ");
+    const a = el("a", null, data.website);
+    a.href = "https://" + data.website;
+    a.target = "_blank"; a.rel = "noopener";
+    dateP.append(a);
+  }
+
+  // Logo: the brand's own favicon, or a circle with its first letter.
+  const logo = document.getElementById("logo");
+  const showLetter = () => {
+    logo.replaceChildren(el("span", "letter", (data.brand.trim()[0] || "?").toUpperCase()));
+  };
+  if (data.website) {
+    const img = new Image();
+    img.alt = "";
+    img.onerror = showLetter;
+    img.src = "https://www.google.com/s2/favicons?domain=" + encodeURIComponent(data.website) + "&sz=128";
+    logo.replaceChildren(img);
+  } else {
+    showLetter();
+  }
+
+  // ---------- Sections and navigation ----------
+  const SECTIONS = [
+    ["score", "Your score"],
+    ["customer", "What a customer saw"],
+    ["competitor", "Vs top competitor"],
+    ["story", "Your story"],
+    ["recommends", "Who AI recommends"],
+    ["fixes", "Your fixes"],
+    ["why", "Why AI picks them"],
+    ["readable", "Can AI read your site?"],
+    ["where", "Where competitors get picked"],
+    ["answers", "Every answer"],
+    ["again", "Check again"],
+    ["ask", "Ask AI yourself"],
+  ];
+  const builders = { score: buildScore, customer: buildCustomer, answers: buildAnswers };
+
+  const main = document.getElementById("sections");
+  const track = document.getElementById("track");
+  for (const [id, title] of SECTIONS) {
+    const sec = el("section", "block");
+    sec.id = id;
+    sec.append(el("h2", null, title));
+    if (builders[id]) builders[id](sec);
+    else {
+      sec.classList.add("coming-soon");  // hidden when printing
+      const p = el("div", "panel"); p.append(el("p", "soon", "Coming soon")); sec.append(p);
+    }
+    main.append(sec);
+
+    const a = el("a", null, title);
+    a.href = "#" + id;
+    a.dataset.target = id;
+    // Scroll in JS rather than relying on "#id" navigation, which some viewers
+    // (previews, email clients, data: URLs) don't handle.
+    a.addEventListener("click", e => {
+      e.preventDefault();
+      const smooth = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+      sec.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "start" });
+      try { history.replaceState(null, "", "#" + id); } catch (_) {}
+    });
+    track.append(a);
+  }
+
+  // Arrow buttons scroll the bar; disable them at the ends.
+  const left = document.getElementById("nav-left");
+  const right = document.getElementById("nav-right");
+  const step = () => track.clientWidth * 0.7;
+  left.onclick = () => track.scrollBy({ left: -step() });
+  right.onclick = () => track.scrollBy({ left: step() });
+  const updateArrows = () => {
+    left.disabled = track.scrollLeft <= 1;
+    right.disabled = track.scrollLeft + track.clientWidth >= track.scrollWidth - 1;
+  };
+  track.addEventListener("scroll", updateArrows);
+  window.addEventListener("resize", updateArrows);
+  updateArrows();
+
+  // Highlight the item for the section on screen (the last one whose top
+  // has passed just below the sticky bar), and keep it visible in the bar.
+  const links = [...track.querySelectorAll("a")];
+  const secs = SECTIONS.map(([id]) => document.getElementById(id));
+  let current = null;
+  const setActive = id => {
+    if (id === current) return;
+    current = id;
+    for (const a of links) {
+      const on = a.dataset.target === id;
+      a.classList.toggle("active", on);
+      if (on) {
+        a.setAttribute("aria-current", "true");
+        const aL = a.offsetLeft - track.offsetLeft, aR = aL + a.offsetWidth;
+        if (aL < track.scrollLeft || aR > track.scrollLeft + track.clientWidth)
+          track.scrollTo({ left: aL - 24 });
+      } else a.removeAttribute("aria-current");
+    }
+  };
+  const spy = () => {
+    const line = document.querySelector("nav.toc").offsetHeight + 40;
+    let id = secs[0].id;
+    for (const sec of secs) if (sec.getBoundingClientRect().top <= line) id = sec.id;
+    // At the very bottom, the last section counts as on screen.
+    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2)
+      id = secs[secs.length - 1].id;
+    setActive(id);
+  };
+  window.addEventListener("scroll", spy, { passive: true });
+  window.addEventListener("resize", spy);
+  spy();
+
+  // ---------- Download PDF ----------
+  // Every "Read the whole answer" section is opened for printing, then put back.
+  let openedForPrint = [];
+  window.addEventListener("beforeprint", () => {
+    openedForPrint = [...document.querySelectorAll("details:not([open])")];
+    openedForPrint.forEach(d => (d.open = true));
+  });
+  window.addEventListener("afterprint", () => {
+    openedForPrint.forEach(d => (d.open = false));
+    openedForPrint = [];
+  });
+  document.getElementById("btn-pdf").addEventListener("click", () => window.print());
+
+  // ---------- Save score image ----------
+  document.getElementById("btn-img").addEventListener("click", () => {
+    const canvas = drawScoreCard();
+    const name = "score-" + (data.brand.trim().replace(/[\\/:*?"<>|]+/g, "").replace(/\s+/g, "-") || "brand") + ".png";
+    canvas.toBlob(blob => {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = name;
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }, "image/png");
+  });
+
+  function drawScoreCard() {
+    const W = 1200, H = 630;
+    const canvas = document.createElement("canvas");
+    canvas.width = W; canvas.height = H;
+    const ctx = canvas.getContext("2d");
+    const font = (weight, size) => `${weight} ${size}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+    const pct = s.percent_named || 0;
+
+    // Background with a soft red glow.
+    ctx.fillStyle = "#0f1115";
+    ctx.fillRect(0, 0, W, H);
+    for (const [x, y, r, a] of [[220, 120, 520, 0.28], [960, 560, 460, 0.16]]) {
+      const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+      g.addColorStop(0, `rgba(239, 68, 68, ${a})`);
+      g.addColorStop(1, "rgba(239, 68, 68, 0)");
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    // Brand name, large, shrunk to fit the left column.
+    const left = 80, colW = 620;
+    let size = 84;
+    ctx.font = font(800, size);
+    while (ctx.measureText(data.brand).width > colW && size > 36) ctx.font = font(800, --size);
+    ctx.fillStyle = "#ffffff";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillText(data.brand, left, 230, colW);
+
+    // Headline.
+    ctx.font = font(500, 34);
+    ctx.fillStyle = "#e6e8ec";
+    ctx.fillText(`AI named us in ${s.answers_named} of ${s.answers_succeeded} answers`, left, 300, colW);
+
+    // One pill per platform.
+    let x = left;
+    ctx.font = font(600, 24);
+    for (const name of platforms) {
+      const p = s.per_platform[name];
+      const label = `${name} ${p.named}/${p.answers}`;
+      const w = ctx.measureText(label).width + 40;
+      if (x + w > left + colW) break;
+      roundRect(ctx, x, 345, w, 48, 24);
+      ctx.fillStyle = "rgba(255,255,255,0.08)"; ctx.fill();
+      ctx.strokeStyle = "rgba(255,255,255,0.18)"; ctx.lineWidth = 1.5; ctx.stroke();
+      ctx.fillStyle = "#e6e8ec";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, x + 20, 370);
+      x += w + 12;
+    }
+
+    // Percentage ring on the right.
+    const cx = 935, cy = 300, r = 150;
+    ctx.lineWidth = 28;
+    ctx.lineCap = "round";
+    ctx.strokeStyle = "#2a2f3a";
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
+    if (pct > 0) {
+      ctx.strokeStyle = "#f87171";
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(pct, 100) / 100);
+      ctx.stroke();
+    }
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillStyle = "#ffffff";
+    ctx.font = font(800, 88);
+    ctx.fillText(Math.round(pct) + "%", cx, cy + 22);
+    ctx.fillStyle = "#9aa1ad";
+    ctx.font = font(500, 26);
+    ctx.fillText("named us", cx, cy + 66);
+
+    // Footer.
+    ctx.textAlign = "left";
+    ctx.strokeStyle = "rgba(255,255,255,0.12)";
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(left, 540); ctx.lineTo(W - left, 540); ctx.stroke();
+    ctx.fillStyle = "#9aa1ad";
+    ctx.font = font(500, 22);
+    ctx.fillText("AI visibility check", left, 580);
+
+    return canvas;
+  }
+
+  function roundRect(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  // ---------- Answer text: tiny markdown converter ----------
+  // Handles **bold**, _italic_ / *italic*, and [text](url) links (shown as the
+  // text only, with utm_* tracking removed). Everything is built with DOM text
+  // nodes, so any HTML in an answer is shown as plain text, never run.
+  // (Function declarations, so the section builders above can call them.)
+  function inlinePattern() {
+    return new RegExp(
+      String.raw`\[([^\[\]]+)\]\((https?:\/\/[^\s)]+)\)` +   // 1,2: [text](url), text may span lines
+      String.raw`|\*\*([^\n]+?)\*\*` +                          // 3:   **bold**
+      String.raw`|(?<![\w*])\*(?![\s*])([^*\n]+?)\*(?![\w*])` + // 4:   *italic*
+      String.raw`|(?<!\w)_(?![\s_])([^_\n]+?)_(?!\w)`,          // 5:   _italic_
+      "g");
+  }
+
+  function cleanUrl(url) {
+    try {
+      const u = new URL(url);
+      for (const k of [...u.searchParams.keys()]) if (/^utm_/i.test(k)) u.searchParams.delete(k);
+      return u.toString().replace(/\?$/, "");
+    } catch (_) {
+      return url.replace(/[?&]utm_[^#]*/i, "");
+    }
+  }
+
+  function renderInline(text, parent) {
+    let last = 0;
+    for (const m of text.matchAll(inlinePattern())) {
+      if (m.index > last) parent.append(text.slice(last, m.index));
+      if (m[1] !== undefined) {
+        const a = el("a");
+        a.href = cleanUrl(m[2]);
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        renderInline(m[1], a);
+        parent.append(a);
+      } else if (m[3] !== undefined) {
+        const b = el("strong"); renderInline(m[3], b); parent.append(b);
+      } else {
+        const i = el("em"); renderInline(m[4] ?? m[5], i); parent.append(i);
+      }
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) parent.append(text.slice(last));
+    return parent;
+  }
+
+  // A <pre> keeps the answer's line breaks; its content is the formatted text.
+  function answerBlock(text) { return renderInline(text, el("pre", "md")); }
+
+  // ---------- Section builders ----------
+  function buildScore(sec) {
+    const pct = s.percent_named || 0;
+    const panel = el("div", "panel score");
+    panel.innerHTML = `
+      <div class="ring">
+        <svg width="140" height="140" viewBox="0 0 140 140" aria-hidden="true">
+          <circle cx="70" cy="70" r="60" fill="none" stroke="#2a2f3a" stroke-width="14"/>
+          <circle class="arc" cx="70" cy="70" r="60" fill="none" stroke="#4ade80"
+                  stroke-width="14" stroke-linecap="round"/>
+        </svg>
+        <div class="pct"></div>
+      </div>
+      <div><p class="big"></p><p class="small"></p></div>`;
+    const c = 2 * Math.PI * 60;
+    const arc = panel.querySelector(".arc");
+    arc.setAttribute("stroke-dasharray", c);
+    arc.setAttribute("stroke-dashoffset", c * (1 - pct / 100));
+    if (pct === 0) arc.style.display = "none";
+    panel.querySelector(".pct").textContent = Math.round(pct) + "%";
+    panel.querySelector(".big").textContent =
+      `AI named you in ${s.answers_named} of ${s.answers_succeeded} answers`;
+    panel.querySelector(".small").textContent = `Named first in ${s.named_first} answer(s)`;
+
+    const tallies = el("div", "tallies");
+    for (const name of platforms) {
+      const p = s.per_platform[name];
+      const box = el("div", "tally");
+      box.append(el("div", "name", name), el("div", "num", `${p.named}/${p.answers}`));
+      tallies.append(box);
+    }
+    sec.append(panel, tallies);
+  }
+
+  // The first question, exactly as a customer asking the AI would have seen it.
+  function buildCustomer(sec) {
+    const panel = el("div", "panel");
+    const r = data.records.find(r => !r.error && r.answer);
+    if (!r) {
+      panel.append(el("p", "soon", "No AI answered, so there is nothing to show yet."));
+      sec.append(panel);
+      return;
+    }
+    const chat = el("div", "chat");
+    const q = el("div", "bubble user");
+    q.append(el("div", "who", "Customer"), el("pre", null, r.question));
+    const a = el("div", "bubble ai");
+    a.append(el("div", "who", r.platform), answerBlock(r.answer));
+    chat.append(q, a);
+    const v = el("p", "verdict " + (r.position ? "named" : "notnamed"),
+      r.position ? `${r.platform} named you #${r.position} in this answer.`
+                 : `${r.platform} did not name you in this answer.`);
+    panel.append(chat, v);
+    sec.append(panel);
+  }
+
+  function buildAnswers(sec) {
+    const panel = el("div", "panel");
+    const table = el("table");
+    const head = el("tr");
+    head.append(el("th", null, "Question"));
+    for (const name of platforms) head.append(el("th", null, name));
+    const thead = el("thead"); thead.append(head);
+    const rows = el("tbody");
+
+    const questions = [];
+    for (const r of data.records) if (!questions.includes(r.question)) questions.push(r.question);
+
+    for (const q of questions) {
+      const tr = el("tr", "q");
+      tr.append(el("td", null, q));
+      const recs = platforms.map(p => data.records.find(r => r.question === q && r.platform === p));
+      for (const r of recs) {
+        if (!r || r.error) tr.append(el("td", "noanswer", "Didn't answer"));
+        else if (r.position) tr.append(el("td", "named", `Named you #${r.position}`));
+        else tr.append(el("td", "notnamed", "Not named"));
+      }
+      rows.append(tr);
+
+      const more = el("tr", "more");
+      const td = el("td");
+      td.colSpan = platforms.length + 1;
+      const det = el("details");
+      det.append(el("summary", null, "Read the whole answer"));
+      recs.forEach((r, i) => {
+        const box = el("div", "answer");
+        box.append(el("h3", null, platforms[i]));
+        if (r && r.answer) box.append(answerBlock(r.answer));
+        else box.append(el("p", "empty", r && r.error ? "Error: " + r.error : "No answer."));
+        det.append(box);
+      });
+      td.append(det);
+      more.append(td);
+      rows.append(more);
+    }
+    table.append(thead, rows);
+    panel.append(table);
+    sec.append(panel);
+  }
+</script>
+</body>
+</html>
+"""
+
+
+def main():
+    with open(RESULTS_FILE, encoding="utf-8") as f:
+        data = json.load(f)
+    data.setdefault("website", "")  # results.json files from before the website prompt
+
+    # Embed the data safely inside <script>: escape "<" so text like "</script>"
+    # in an answer can't end the block early.
+    embedded = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
+    html = TEMPLATE.replace("__DATA__", embedded)
+
+    with open(REPORT_FILE, "w", encoding="utf-8") as f:
+        f.write(html)
+    print(f"Wrote {REPORT_FILE}")
+
+
+if __name__ == "__main__":
+    main()
