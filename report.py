@@ -2,6 +2,7 @@
 except the brand's own favicon, loaded from Google's favicon service)."""
 import json
 import os
+from html import escape as html_escape
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RESULTS_FILE = os.path.join(HERE, "results.json")
@@ -140,6 +141,7 @@ TEMPLATE = r"""<!DOCTYPE html>
     background: var(--panel); color: var(--text); border: 1px solid var(--line);
   }
   .btn:hover { border-color: var(--accent); }
+  a.btn { text-decoration: none; display: inline-block; }
 
   /* Printing / "Download PDF" */
   @media print {
@@ -147,7 +149,7 @@ TEMPLATE = r"""<!DOCTYPE html>
     html { scroll-behavior: auto; }
     body { background: #fff; color: #111; font-size: 12pt; }
     .wrap { max-width: none; padding: 0; }
-    nav.toc, .actions, details summary { display: none !important; }
+    nav.toc, .actions, .home-link, details summary { display: none !important; }
     header { padding-top: 0; }
     header p, header a, .score .small, .tally .name, thead th,
     .bubble .who, details .answer h3, .soon, .empty { color: #555; }
@@ -181,6 +183,7 @@ TEMPLATE = r"""<!DOCTYPE html>
     <p id="date"></p>
   </div>
   <div class="actions">
+    __HOME_LINK__
     <button class="btn" id="btn-pdf" type="button">Download PDF</button>
     <button class="btn" id="btn-img" type="button">Save score image</button>
   </div>
@@ -529,7 +532,8 @@ TEMPLATE = r"""<!DOCTYPE html>
     panel.querySelector(".pct").textContent = Math.round(pct) + "%";
     panel.querySelector(".big").textContent =
       `AI named you in ${s.answers_named} of ${s.answers_succeeded} answers`;
-    panel.querySelector(".small").textContent = `Named first in ${s.named_first} answer(s)`;
+    panel.querySelector(".small").textContent = `Named first in ${s.named_first} answer(s)` +
+      (s.answers_timed_out ? ` · ${s.answers_timed_out} didn't answer in time (not counted)` : "");
 
     const tallies = el("div", "tallies");
     for (const name of platforms) {
@@ -629,7 +633,9 @@ TEMPLATE = r"""<!DOCTYPE html>
                      : "No web search"));
           }
           if (r && r.answer) box.append(answerBlock(r.answer));
-          else box.append(el("p", "empty", r && r.error ? "Error: " + r.error : "No answer."));
+          else box.append(el("p", "empty",
+            r && r.timed_out ? `Didn't answer: no reply within ${s.deadline_seconds || "the time limit"}${s.deadline_seconds ? " seconds" : ""}.`
+            : r && r.error ? "Error: " + r.error : "No answer."));
           group.append(box);
         }
         det.append(group);
@@ -648,15 +654,29 @@ TEMPLATE = r"""<!DOCTYPE html>
 """
 
 
-def main():
-    with open(RESULTS_FILE, encoding="utf-8") as f:
-        data = json.load(f)
-    data.setdefault("website", "")  # results.json files from before the website prompt
+def build_report(data, home_link=None):
+    """The report page for one check's results, as an HTML string.
+    home_link: a URL for a "Check another website" button in the header
+    (the web app passes "/"); None leaves it out, as in the saved report.html.
+    The button is hidden when printing."""
+    data = dict(data)
+    data.setdefault("website", "")  # results files from before the website prompt
+    # Only what the page uses; the saved file path stays on the server.
+    data.pop("file", None)
 
     # Embed the data safely inside <script>: escape "<" so text like "</script>"
     # in an answer can't end the block early.
     embedded = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
-    html = TEMPLATE.replace("__DATA__", embedded)
+    link = ""
+    if home_link:
+        link = f'<a class="btn home-link" href="{html_escape(home_link, quote=True)}">Check another website</a>'
+    return TEMPLATE.replace("__HOME_LINK__", link).replace("__DATA__", embedded)
+
+
+def main():
+    with open(RESULTS_FILE, encoding="utf-8") as f:
+        data = json.load(f)
+    html = build_report(data)
 
     with open(REPORT_FILE, "w", encoding="utf-8") as f:
         f.write(html)

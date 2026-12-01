@@ -55,6 +55,21 @@ is only needed if you turn Gemini on (see below).
 4. Open `report.html` in a browser. Use **Download PDF** to print it and
    **Save score image** for a 1200×630 PNG.
 
+## Run from other code
+
+```python
+from check import run_check
+
+results = run_check("zaka.ai", runs=1, platforms=["openai"],
+                    on_progress=lambda stage, done, total, platform, question: ...)
+print(results["id"], results["summary"]["percent_named"])
+```
+
+Leave `name` and `location` out to detect them, or pass them to skip
+detection (`location=""` leaves it empty). Each check is saved to
+`results/<id>.json`; the command line also writes the latest one to
+`results.json`.
+
 ## Gemini is optional
 
 Gemini is off by default. To include it, set this at the top of `check.py`:

@@ -1,4 +1,5 @@
-import os, re, sys, json, time, threading
+import os, re, sys, json, time, threading, logging, uuid
+from functools import partial
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import urllib.request
@@ -41,22 +42,44 @@ SITE_SKIP_SEGMENTS = {"blog", "blogs", "news", "tag", "tags", "category", "categ
                       "event", "events", "feed", "page"}
 
 GEMINI_SEARCH_TOOL = types.Tool(google_search=types.GoogleSearch())
+# Gemini 3 thinking depth: "low", "medium" (the model's default) or "high"
+# ("minimal" isn't supported by 3.8 Flash). The docs say "low" reduces
+# time-to-answer; these answers are short recommendation lists, so "low" is used.
+GEMINI_THINKING_LEVEL = "low"
 GEMINI_RETRIES = 3        # extra tries after a 503 or a timeout
 GEMINI_RETRY_WAIT = 10    # seconds between tries
 
 WORKERS = 6               # answer calls running at once; --workers overrides
+DEADLINE = 45             # seconds to wait for one answer (retries included); --deadline overrides.
+                          # A late answer is recorded as "Didn't answer" (timed out).
 RATE_LIMIT_RETRIES = 3    # extra tries after a 429 (rate limit), on any platform
 RATE_LIMIT_WAIT = 20      # seconds before the 1st retry; 2x, 3x for the next ones
                           # (or the server's Retry-After, if it asks for longer)
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+RESULTS_DIR = os.path.join(HERE, "results")   # one <id>.json per check
+
 # Per-thread counters for the answer call being made in that thread.
 _call_stats = threading.local()
-_print_lock = threading.Lock()
 
-def say(*a, **k):
-    """print() that keeps lines from parallel calls from mixing."""
-    with _print_lock:
-        print(*a, **k, flush=True)
+# Notes such as retries go to this logger, never to print(). The command line
+# shows them on screen; code that imports run_check sees nothing unless it
+# sets up logging itself.
+log = logging.getLogger("ai_visibility")
+log.addHandler(logging.NullHandler())
+
+_KEY_LIKE = re.compile(r"\b(sk-[A-Za-z0-9_\-*]{8,}|AIza[0-9A-Za-z_\-]{20,})")
+
+def scrub_secrets(text):
+    """Remove API keys (and anything shaped like one) from an error message
+    before it is saved, logged or shown."""
+    if not text:
+        return text
+    for var in ("OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY"):
+        key = os.getenv(var)
+        if key and len(key) >= 8:
+            text = text.replace(key, "[hidden]")
+    return _KEY_LIKE.sub("[hidden]", text)
 
 def _count(name):
     setattr(_call_stats, name, getattr(_call_stats, name, 0) + 1)
@@ -72,9 +95,9 @@ def anthropic_client():
             api_key=os.getenv("ANTHROPIC_API_KEY"), timeout=60.0, max_retries=0)
     return _anthropic_client
 
-def ask_openai(question):
+def ask_openai(question, model=None):
     r = openai_client.responses.create(
-        model=OPENAI_ANSWER_MODEL,
+        model=model or OPENAI_ANSWER_MODEL,
         tools=[{"type": "web_search"}],  # current tool type ("web_search_preview" is legacy)
         input=question,
     )
@@ -110,15 +133,17 @@ def ask_gemini(question):
                 model=GEMINI_MODEL,
                 contents=question,
                 # Google Search grounding, as in the current Gemini docs.
-                config=types.GenerateContentConfig(tools=[GEMINI_SEARCH_TOOL]),
+                config=types.GenerateContentConfig(
+                    tools=[GEMINI_SEARCH_TOOL],
+                    thinking_config=types.ThinkingConfig(thinking_level=GEMINI_THINKING_LEVEL)),
             )
             return r.text, {"searches": gemini_search_info(r)}
         except Exception as e:
             if attempt == GEMINI_RETRIES or not _gemini_should_retry(e):
                 raise  # reported by the question loop, which moves on
             _count("gemini_retries")
-            say(f"    Gemini: {type(e).__name__}, retrying in {GEMINI_RETRY_WAIT}s "
-                f"(try {attempt + 2} of {1 + GEMINI_RETRIES})")
+            log.info(f"    Gemini: {type(e).__name__}, retrying in {GEMINI_RETRY_WAIT}s "
+                     f"(try {attempt + 2} of {1 + GEMINI_RETRIES})")
             time.sleep(GEMINI_RETRY_WAIT)
 
 def is_rate_limit(e):
@@ -146,14 +171,15 @@ def with_rate_limit_retry(fn, label):
                 raise
             wait = max(RATE_LIMIT_WAIT * (attempt + 1), _retry_after(e) or 0)
             _count("rate_limit_retries")
-            say(f"    {label}: rate limited (429), retrying in {wait:.0f}s "
-                f"(try {attempt + 2} of {1 + RATE_LIMIT_RETRIES})")
+            log.info(f"    {label}: rate limited (429), retrying in {wait:.0f}s "
+                     f"(try {attempt + 2} of {1 + RATE_LIMIT_RETRIES})")
             time.sleep(wait)
 
 # Anthropic's server-side web search tool (runs on Anthropic's servers; billed
 # per search). web_search_20250305 is the version the docs list as compatible
 # with every model that supports web search.
-ANTHROPIC_WEB_SEARCH = {"type": "web_search_20250305", "name": "web_search", "max_uses": 5}
+# max_uses caps searches per answer (the docs: 1-3 is typical for single-fact questions).
+ANTHROPIC_WEB_SEARCH = {"type": "web_search_20250305", "name": "web_search", "max_uses": 3}
 
 def ask_anthropic(question):
     messages = [{"role": "user", "content": question}]
@@ -302,7 +328,7 @@ def fetch_site_text(website):
             chunks.append(f"[{final_url}]\n{page_text}")
             read.append(final_url)
         except Exception as e:
-            print(f"  (skipped {url}: {type(e).__name__})")
+            log.info(f"  (skipped {url}: {type(e).__name__})")
     combined = "\n\n".join(chunks)[:SITE_MAX_CHARS]
     if len(combined.strip()) < 200:
         raise RuntimeError("the site has almost no readable text (it may need JavaScript to load)")
@@ -471,7 +497,7 @@ def generate_profile(website, brand, location=None, attempts=2, site=None):
         if attempt == attempts:
             listed = "; ".join(f'"{q}": {", ".join(f)}' for q, f in problems.items())
             raise ValueError(f"some questions break the rules: {listed}")
-        print(f"  ({len(problems)} question(s) broke the rules; asking the model again)")
+        log.info(f"  ({len(problems)} question(s) broke the rules; asking the model again)")
         messages += [
             {"role": "assistant", "content": reply},
             {"role": "user", "content": "Rewrite the questions that break the rules:\n" +
@@ -492,6 +518,382 @@ ALL_PLATFORMS = {"openai": ("OpenAI", ask_openai),
                  "gemini": ("Gemini", ask_gemini),
                  "anthropic": ("Anthropic", ask_anthropic)}
 
+# ---------- Running a check (no input() or print() from here to the command line) ----------
+
+# Stages passed to on_progress(stage, done, total, platform, question).
+STAGE_READING = "reading_website"
+STAGE_DETECTING = "detecting_company"
+STAGE_QUESTIONS = "generating_questions"
+STAGE_ASKING = "asking_platforms"
+STAGE_ANSWER = "answer_done"        # after every finished answer
+STAGE_SAVING = "saving"
+
+def _notify(on_progress, stage, done=0, total=0, platform=None, question=None):
+    if on_progress:
+        on_progress(stage, done, total, platform, question)
+
+def default_platforms():
+    """Platform keys used when none are given: OpenAI plus the USE_ flags."""
+    return ["openai"] + (["gemini"] if USE_GEMINI else []) + (["anthropic"] if USE_ANTHROPIC else [])
+
+def detect_company(website, on_progress=None):
+    """Read the website and detect the company's name and location.
+    Returns {"site": (text, pages) or None, "detected": {...}, "warnings": [...]}.
+    Never raises for a site or detection failure: it is listed in "warnings"."""
+    website = normalize_website(website)
+    warnings = []
+    _notify(on_progress, STAGE_READING)
+    site = None
+    try:
+        site = fetch_site_text(website)
+    except Exception as e:
+        warnings.append(f"Couldn't read the website: {e}")
+    _notify(on_progress, STAGE_DETECTING)
+    detected = {"name": None, "location": None, "countries_served": [], "sources": []}
+    try:
+        detected = detect_identity(website, site[0] if site else "")
+    except Exception as e:
+        warnings.append(f"Detection failed: {type(e).__name__}: {e}")
+    return {"site": site, "detected": detected, "warnings": [scrub_secrets(w) for w in warnings]}
+
+def prepare_check(website, name=None, location=None, company=None, on_progress=None):
+    """Everything before the platforms are asked: the website, the company's
+    name and location, and the questions.
+    name / location: None = detect it; "" (location only) = leave it empty.
+    Detection runs only if name or location is None. company: a detect_company()
+    result to reuse instead of reading and detecting again."""
+    website = normalize_website(website or "")
+    if not website or "." not in website:
+        raise ValueError(f"not a valid website: {website!r}")
+    stem = domain_stem(website)
+    warnings = []
+
+    need_detection = name is None or location is None
+    if company is None:
+        if need_detection:
+            company = detect_company(website, on_progress)
+        else:
+            # Name and location given: read the site for the questions, don't detect.
+            _notify(on_progress, STAGE_READING)
+            company = {"site": None, "detected": None, "warnings": []}
+            try:
+                company["site"] = fetch_site_text(website)
+            except Exception as e:
+                company["warnings"].append(f"Couldn't read the website: {e}")
+    warnings += company["warnings"]
+    site = company["site"]
+    detected = company["detected"] or {"name": None, "location": None,
+                                       "countries_served": [], "sources": []}
+
+    brand = " ".join((name or "").split()) or detected["name"] or stem.capitalize()
+    if location is None:
+        location = detected["location"]
+        location_source = "detected" if location else None
+    else:
+        location = " ".join(location.split()) or None
+        location_source = ("detected" if location and location == detected["location"]
+                           else "user" if location else None)
+
+    # The brand counts as named if an answer lists the name or the domain stem
+    # as a whole word. Very short stems would match too much.
+    match_names = list(dict.fromkeys(n.lower() for n in (brand, stem if len(stem) >= 3 else "") if n))
+
+    profile = {
+        "detected_name": detected["name"],
+        "detected_location": detected["location"],
+        "countries_served": detected["countries_served"],
+        "detection_sources": detected["sources"],
+        "detected": company["detected"] is not None,  # False when name and location were given
+        "brand": brand,
+        "location": location,
+        "location_source": location_source,
+        "match_names": match_names,
+    }
+
+    # Questions: generated from the website, or questions.txt as the fallback.
+    generated, questions_source = None, "questions.txt"
+    if not GENERATE_QUESTIONS:
+        warnings.append("GENERATE_QUESTIONS is False: using questions.txt.")
+    elif not site:
+        warnings.append("The website couldn't be read: using questions.txt.")
+    else:
+        _notify(on_progress, STAGE_QUESTIONS)
+        try:
+            generated = generate_profile(website, brand, location, site=site)
+            questions_source = "generated"
+        except Exception as e:
+            warnings.append(f"Couldn't generate questions: {e}. Using questions.txt.")
+    profile = {**(generated or {"pages_read": site[1] if site else []}), **profile}
+
+    if generated:
+        questions = generated["questions"]
+    else:
+        # One question per line; blank lines are skipped.
+        with open(os.path.join(HERE, "questions.txt"), encoding="utf-8") as f:
+            questions = [line.strip() for line in f if line.strip()]
+
+    return {"website": website, "brand": brand, "location": location, "profile": profile,
+            "questions": questions, "questions_source": questions_source,
+            "warnings": [scrub_secrets(w) for w in warnings]}
+
+class AnswerTimedOut(Exception):
+    pass
+
+def _call_with_deadline(fn, deadline, stats):
+    """Run fn() in its own thread and wait at most `deadline` seconds.
+    Returns fn's value; raises AnswerTimedOut if it is late, or fn's own error.
+    A late call can't be stopped: it finishes in the background and its
+    result is thrown away. stats["live"] becomes that call's retry counters."""
+    box = {}
+    finished = threading.Event()
+
+    def target():
+        _call_stats.__dict__.clear()
+        stats["live"] = _call_stats.__dict__  # same dict, so retries show even if late
+        try:
+            box["value"] = fn()
+        except BaseException as e:
+            box["error"] = e
+        finally:
+            finished.set()
+
+    threading.Thread(target=target, daemon=True, name="answer-call").start()
+    if not finished.wait(deadline):
+        raise AnswerTimedOut(f"timed out after {deadline:g}s")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+def _answer_one(question, name, ask, run, match_names, deadline=DEADLINE):
+    """One answer and its brands. Runs in a worker thread. Never raises:
+    errors go in the record. An answer not back within `deadline` seconds
+    (retries included) is recorded as timed out: "Didn't answer"."""
+    record = {
+        "question": question,
+        "platform": name,
+        "run": run,
+        "answer": None,
+        "brands": [],
+        "position": None,
+        "matched_as": None,        # the exact listed brand string that matched
+        "error": None,             # why there is no answer ("timed out", or the error)
+        "timed_out": False,        # True = no answer within the deadline ("Didn't answer")
+        "seconds": None,           # how long the answer call took, retries and waits included
+        "rate_limit_retries": 0,   # 429 retries for this answer
+    }
+    if name == "Gemini":
+        record["retries"] = 0      # Gemini 503/504/timeout retries for this answer
+    stats = {}
+    t0 = time.perf_counter()
+    try:
+        try:
+            reply = _call_with_deadline(
+                lambda: with_rate_limit_retry(lambda: ask(question), name), deadline, stats)
+        except AnswerTimedOut:
+            record["timed_out"] = True
+            record["error"] = "timed out"
+            return record
+        finally:
+            live = dict(stats.get("live", {}))
+            record["seconds"] = round(time.perf_counter() - t0, 2)
+            record["rate_limit_retries"] = live.get("rate_limit_retries", 0)
+            if name == "Gemini":
+                record["retries"] = live.get("gemini_retries", 0)
+        # A platform may return (text, extra fields), e.g. Gemini's "searches".
+        if isinstance(reply, tuple):
+            reply, extra = reply
+            record.update(extra)
+        record["answer"] = reply
+        record["brands"] = with_rate_limit_retry(
+            lambda: extract_brands(record["answer"]), "Brand extraction")
+        record["position"], record["matched_as"] = find_brand(match_names, record["brands"])
+    except Exception as e:
+        record["error"] = scrub_secrets(f"{type(e).__name__}: {e}")
+    return record
+
+def answer_label(record):
+    """How one answer reads in tables: "Named #N", "Not named" or "Didn't answer"."""
+    if record is None:
+        return "waiting..."
+    if record["error"] is not None:
+        return "Didn't answer"
+    return f"Named #{record['position']}" if record["position"] else "Not named"
+
+def summarize(records, questions, platform_names, runs, workers, deadline=DEADLINE):
+    """The summary block of results.json. Answers that failed or timed out
+    ("Didn't answer") don't count towards the score. "failed" counts errors
+    only; timeouts are counted separately in "timed_out"."""
+    def tally(rs):
+        ok = [r for r in rs if r["error"] is None]
+        hits = [r for r in ok if r["position"] is not None]
+        late = sum(1 for r in rs if r.get("timed_out"))
+        return {"named": len(hits), "answers": len(ok), "failed": len(rs) - len(ok) - late,
+                "timed_out": late,
+                "best_position": min((r["position"] for r in hits), default=None)}
+
+    succeeded = [r for r in records if r["error"] is None]
+    timed_out = sum(1 for r in records if r.get("timed_out"))
+    named = [r for r in succeeded if r["position"] is not None]
+    total = len(succeeded)
+
+    # Timing per platform, over every answer call (failed ones included).
+    # Calls run in parallel, so these totals add up to more than the wall time.
+    timing = {}
+    for name in platform_names:
+        rs = [r for r in records if r["platform"] == name and r["seconds"] is not None]
+        slowest = max(rs, key=lambda r: r["seconds"], default=None)
+        timing[name] = {
+            "answers": len(rs),
+            "total_seconds": round(sum(r["seconds"] for r in rs), 1),
+            "average_seconds": round(sum(r["seconds"] for r in rs) / len(rs), 1) if rs else None,
+            "slowest_seconds": slowest["seconds"] if slowest else None,
+            "slowest_question": slowest["question"] if slowest else None,
+            "slowest_run": slowest["run"] if slowest else None,
+            "rate_limit_retries": sum(r["rate_limit_retries"] for r in rs),
+            "timed_out": sum(1 for r in rs if r.get("timed_out")),
+        }
+        if name == "Gemini":
+            timing[name]["gemini_retries"] = sum(r.get("retries", 0) for r in rs)
+
+    return {
+        "runs_per_question": runs,
+        "answers_succeeded": total,
+        "answers_failed": len(records) - total - timed_out,
+        "answers_timed_out": timed_out,   # "Didn't answer": no reply within the deadline
+        "answers_named": len(named),
+        "percent_named": round(100 * len(named) / total, 1) if total else 0.0,
+        "named_first": sum(1 for r in named if r["position"] == 1),
+        "per_platform": {n: tally([r for r in records if r["platform"] == n])
+                         for n in platform_names},
+        "per_question": [
+            {"question": q,
+             **tally([r for r in records if r["question"] == q]),
+             "per_platform": {n: tally([r for r in records
+                                        if r["question"] == q and r["platform"] == n])
+                              for n in platform_names}}
+            for q in questions
+        ],
+        # each distinct matched brand string -> how many answers it appeared in
+        "matched_as": dict(Counter(r["matched_as"] for r in named if r.get("matched_as")).most_common()),
+        "timing": timing,
+        "workers": workers,
+        "deadline_seconds": deadline,
+    }
+
+def new_check_id(website):
+    """Unique and sortable, e.g. 20261202-153012-zaka-3f9a1c."""
+    stem = re.sub(r"[^a-z0-9-]", "", domain_stem(normalize_website(website))) or "site"
+    return f"{datetime.now():%Y%m%d-%H%M%S}-{stem}-{uuid.uuid4().hex[:6]}"
+
+def save_results(results, path=None):
+    """Write results to path, by default results/<id>.json. Returns the path."""
+    if path is None:
+        os.makedirs(RESULTS_DIR, exist_ok=True)
+        path = os.path.join(RESULTS_DIR, f"{results['id']}.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(results, f, ensure_ascii=False, indent=2)
+    return path
+
+def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platforms=None,
+              workers=WORKERS, on_progress=None, *, openai_model=None,
+              profile_only=False, prepared=None, check_id=None, deadline=DEADLINE,
+              on_questions=None, on_answer=None):
+    """Run a whole check and return the results dictionary (also saved to
+    results/<id>.json, whose path is in results["file"]).
+
+    website:      "zaka.ai", "www.zaka.ai" or a full https:// address.
+    name, location: None = detect (one OpenAI web-search call, only if either is None).
+                  location "" = leave it empty without detecting.
+    runs:         runs per question.
+    platforms:    keys from ALL_PLATFORMS, e.g. ["openai", "gemini"]; None = default_platforms().
+    workers:      answer calls running at once.
+    on_progress:  called as on_progress(stage, done, total, platform, question) at the start
+                  of each stage and after every finished answer. Calls never overlap, even
+                  though answers run in parallel.
+    openai_model: model for the OpenAI answers (default OPENAI_ANSWER_MODEL).
+    profile_only: stop after the questions: nothing is asked or saved.
+    prepared:     a prepare_check() result to reuse.
+    check_id:     the id to save under (default: a new one from new_check_id()).
+    deadline:     seconds to wait for one answer; later ones are recorded as timed out.
+    on_questions: called once before asking, as on_questions(questions, platform_labels, runs).
+    on_answer:    called with each finished record (same lock as on_progress, called first).
+    """
+    started = time.time()
+    check_id = check_id or new_check_id(website or "")
+    if runs < 1 or workers < 1 or deadline <= 0:
+        raise ValueError("runs, workers and deadline must be 1 or more")
+    keys = list(dict.fromkeys(p.strip().lower() for p in (platforms or default_platforms())))
+    unknown = [k for k in keys if k not in ALL_PLATFORMS]
+    if unknown or not keys:
+        raise ValueError(f"unknown platform(s) {unknown}; choose from {', '.join(ALL_PLATFORMS)}")
+
+    prep = prepared or prepare_check(website, name, location, on_progress=on_progress)
+    questions = prep["questions"]
+
+    answer_model = openai_model or OPENAI_ANSWER_MODEL
+    platform_models = {"OpenAI": answer_model, "Gemini": GEMINI_MODEL, "Anthropic": ANTHROPIC_MODEL}
+    chosen = []
+    for k in keys:
+        label, ask = ALL_PLATFORMS[k]
+        chosen.append((label, partial(ask_openai, model=answer_model) if k == "openai" else ask))
+
+    results = {
+        "id": check_id,
+        "brand": prep["brand"],
+        "website": prep["website"],
+        "questions_source": prep["questions_source"],
+        # detected name/location/countries/sources, the confirmed brand and location,
+        # match_names, and (if generated) summary, category, questions, pages_read
+        "profile": prep["profile"],
+        "questions": questions,
+        "warnings": prep["warnings"],
+        "date": datetime.now().isoformat(timespec="seconds"),
+        "models": {label: platform_models.get(label) for label, _ in chosen},  # answer model per platform
+        "helper_model": OPENAI_MODEL,  # brand extraction, profile detection, question generation
+        "records": [],
+        "summary": None,
+    }
+    if profile_only:
+        return results
+
+    # One record per question, platform and run, in that order.
+    tasks = [(q, label, ask, run)
+             for q in questions
+             for label, ask in chosen
+             for run in range(1, runs + 1)]
+    if on_questions:
+        on_questions(list(questions), [label for label, _ in chosen], runs)
+    _notify(on_progress, STAGE_ASKING, 0, len(tasks))
+    if any(label == "Anthropic" for label, _ in chosen):
+        anthropic_client()  # create it once here, not from several threads at the same time
+
+    lock, done = threading.Lock(), [0]
+    match_names = prep["profile"]["match_names"]
+
+    def work(task):
+        q, label, ask, run = task
+        record = _answer_one(q, label, ask, run, match_names, deadline)
+        with lock:  # one on_progress / on_answer call at a time
+            done[0] += 1
+            if on_answer:
+                on_answer(record)
+            _notify(on_progress, STAGE_ANSWER, done[0], len(tasks), label, q)
+        return record
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        # map() returns results in the order of tasks, whatever order they finish in.
+        records = list(pool.map(work, tasks))
+
+    results["records"] = records
+    results["summary"] = summarize(records, questions, [label for label, _ in chosen], runs,
+                                   workers, deadline)
+    results["seconds"] = round(time.time() - started, 1)
+    _notify(on_progress, STAGE_SAVING, len(tasks), len(tasks))
+    results["file"] = save_results(results)
+    return results
+
+# ---------- Command line ----------
+
 def parse_args():
     import argparse
     ap = argparse.ArgumentParser(description="Check whether AI assistants name a brand.")
@@ -504,6 +906,9 @@ def parse_args():
                     help=f"runs per question this run (default {RUNS_PER_QUESTION})")
     ap.add_argument("--workers", type=int, metavar="N",
                     help=f"answer calls running at once (default {WORKERS})")
+    ap.add_argument("--deadline", type=int, metavar="N",
+                    help=f"seconds to wait for one answer before recording it as "
+                         f"\"Didn't answer\" (default {DEADLINE})")
     ap.add_argument("--platforms", metavar="LIST",
                     help="comma-separated platforms to run, e.g. openai or openai,anthropic "
                          "(default: OpenAI plus whatever USE_GEMINI / USE_ANTHROPIC turn on)")
@@ -512,6 +917,8 @@ def parse_args():
         ap.error("--runs must be 1 or more")
     if args.workers is not None and args.workers < 1:
         ap.error("--workers must be 1 or more")
+    if args.deadline is not None and args.deadline < 1:
+        ap.error("--deadline must be 1 or more")
     if args.platforms:
         names = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
         unknown = [p for p in names if p not in ALL_PLATFORMS]
@@ -520,16 +927,21 @@ def parse_args():
         args.platforms = list(dict.fromkeys(names))  # keep order, drop repeats
     return args
 
-if __name__ == "__main__":
+def main():
     args = parse_args()
-    PROFILE_ONLY = args.profile_only
-    if args.openai_model:
-        OPENAI_ANSWER_MODEL = args.openai_model
-    if args.runs:
-        RUNS_PER_QUESTION = args.runs
-    if args.workers:
-        WORKERS = args.workers
+    runs = args.runs or RUNS_PER_QUESTION
+    workers = args.workers or WORKERS
+    deadline = args.deadline or DEADLINE
+    platforms = args.platforms or default_platforms()
+    answer_model = args.openai_model or OPENAI_ANSWER_MODEL
     started = time.time()
+    # Retry notes and skipped pages from the check, shown as plain lines.
+    # Only this tool's own logger, so the SDKs' HTTP request logs stay hidden.
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    log.propagate = False
 
     def ask(prompt):
         # Drop the invisible byte-order mark (U+FEFF) that PowerShell adds to piped text
@@ -539,28 +951,31 @@ if __name__ == "__main__":
             text = ""
         return " ".join(text.lstrip(chr(0xFEFF)).split())
 
+    def show_progress(stage, done, total, platform, question):
+        if stage == STAGE_READING:
+            print(f"\nReading {website}...")
+        elif stage == STAGE_DETECTING:
+            print("Detecting the company's name and location (OpenAI web search)...")
+        elif stage == STAGE_QUESTIONS:
+            print("\nGenerating questions...")
+        elif stage == STAGE_ASKING:
+            print(f"\nAsking {total} answers...")
+        elif stage == STAGE_ANSWER:
+            print(f"  [{done}/{total}] {platform}: {question[:70]}", flush=True)
+        elif stage == STAGE_SAVING:
+            print("\nSaving...")
+
     # The website is the only required input; keep just the host name.
     website = normalize_website(ask("Brand website (e.g. zaka.ai): "))
     if not website or "." not in website:
         raise SystemExit("No valid website given.")
     stem = domain_stem(website)
 
-    # Read the site once: used for detection and for the questions.
-    print(f"\nReading {website}...")
-    site = None
-    try:
-        site = fetch_site_text(website)
-    except Exception as e:
-        print(f"*** Couldn't read the website: {e}")
-
-    # Detect the name and location with one web-search call.
-    print("Detecting the company's name and location (OpenAI web search)...")
-    detected = {"name": None, "location": None, "countries_served": [], "sources": []}
-    try:
-        detected = detect_identity(website, site[0] if site else "")
-    except Exception as e:
-        print(f"*** Detection failed: {type(e).__name__}: {e}")
-
+    # Read the site and detect the name and location, then let the user confirm them.
+    company = detect_company(website, show_progress)
+    for w in company["warnings"]:
+        print(f"*** {w}")
+    detected = company["detected"]
     print("\n=== DETECTED ===")
     print(f"Name:             {detected['name'] or '(not found)'}")
     print(f"Based in:         {detected['location'] or '(not found)'}")
@@ -575,47 +990,18 @@ if __name__ == "__main__":
     if detected["location"]:
         location = ask(f"Location [{detected['location']}] (Enter to accept, or type another): ") \
                    or detected["location"]
-        location_source = "detected" if location == detected["location"] else "user"
     else:
         print("The location couldn't be found.")
-        location = ask("Location (city, country), or Enter to leave it empty: ") or None
-        location_source = "user" if location else None
+        location = ask("Location (city, country), or Enter to leave it empty: ")  # "" = empty
 
-    # The brand counts as named if an answer lists the name or the domain stem
-    # ("zaka" also matches "Zaka AI"). Very short stems would match too much.
-    match_names = list(dict.fromkeys(n.lower() for n in (brand, stem if len(stem) >= 3 else "") if n))
-    print(f"Counting the brand as named when an answer lists: {' or '.join(match_names)}")
+    prep = prepare_check(website, brand, location, company=company, on_progress=show_progress)
+    print(f"Counting the brand as named when an answer lists: "
+          f"{' or '.join(prep['profile']['match_names'])}")
+    for w in prep["warnings"][len(company["warnings"]):]:
+        print(f"\n*** {w}")
 
-    detection = {
-        "detected_name": detected["name"],
-        "detected_location": detected["location"],
-        "countries_served": detected["countries_served"],
-        "detection_sources": detected["sources"],
-        "brand": brand,
-        "location": location,
-        "location_source": location_source,
-        "match_names": match_names,
-    }
-
-    # Questions: generated from the website, or questions.txt as the fallback.
-    profile, questions_source = None, "questions.txt"
-    if not GENERATE_QUESTIONS:
-        print("\nGENERATE_QUESTIONS is False: using questions.txt.")
-    elif not site:
-        print("\nThe website couldn't be read: using questions.txt.")
-    else:
-        print("\nGenerating questions...")
-        try:
-            profile = generate_profile(website, brand, location, site=site)
-            questions_source = "generated"
-        except Exception as e:
-            print(f"\n*** Couldn't generate questions: {e}")
-            print("*** Falling back to questions.txt.")
-    # The detection is saved in the profile even when the questions came from questions.txt.
-    profile = {**(profile or {"pages_read": site[1] if site else []}), **detection}
-
-    if questions_source == "generated":
-        questions = profile["questions"]
+    profile = prep["profile"]
+    if prep["questions_source"] == "generated":
         print("\n=== PROFILE ===")
         print(f"Name:     {profile['brand']}")
         print(f"Summary:  {profile['summary']}")
@@ -626,179 +1012,60 @@ if __name__ == "__main__":
         print("Pages read:")
         for u in profile["pages_read"]:
             print(f"  {u}")
-    else:
-        # One question per line; blank lines are skipped.
-        questions_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "questions.txt")
-        with open(questions_file, encoding="utf-8") as f:
-            questions = [line.strip() for line in f if line.strip()]
 
-    print(f"\n=== QUESTIONS ({questions_source}) ===")
-    for i, q in enumerate(questions, 1):
+    print(f"\n=== QUESTIONS ({prep['questions_source']}) ===")
+    for i, q in enumerate(prep["questions"], 1):
         print(f"{i}. {q}")
 
-    if PROFILE_ONLY:
+    if args.profile_only:
         print("\n--profile-only: stopping before the check. No AI platform was asked.")
-        raise SystemExit(0)
+        return
 
-    if args.platforms:
-        platforms = [ALL_PLATFORMS[p] for p in args.platforms]
-    else:
-        platforms = [ALL_PLATFORMS["openai"]]
-        if USE_GEMINI:
-            platforms.append(ALL_PLATFORMS["gemini"])
-        if USE_ANTHROPIC:
-            platforms.append(ALL_PLATFORMS["anthropic"])
-    platform_models = {"OpenAI": OPENAI_ANSWER_MODEL, "Gemini": GEMINI_MODEL,
-                       "Anthropic": ANTHROPIC_MODEL}
-    models = {name: platform_models[name] for name, _ in platforms}
-    print(f"\nPlatforms: {', '.join(f'{n} ({m})' for n, m in models.items())}"
-          f" | {RUNS_PER_QUESTION} run{'' if RUNS_PER_QUESTION == 1 else 's'} per question"
-          f" | {WORKERS} call{'' if WORKERS == 1 else 's'} at once")
-    if any(n == "Anthropic" for n, _ in platforms):
-        anthropic_client()  # create it once here, not from several threads at the same time
+    labels = [ALL_PLATFORMS[k][0] for k in platforms]
+    models = {"OpenAI": answer_model, "Gemini": GEMINI_MODEL, "Anthropic": ANTHROPIC_MODEL}
+    print(f"\nPlatforms: {', '.join(f'{n} ({models[n]})' for n in labels)}"
+          f" | {runs} run{'' if runs == 1 else 's'} per question"
+          f" | {workers} call{'' if workers == 1 else 's'} at once | {deadline}s per answer")
 
-    # 1. One record per question, platform and run, in that order.
-    tasks = [(question, name, ask, run)
-             for question in questions
-             for name, ask in platforms
-             for run in range(1, RUNS_PER_QUESTION + 1)]
-    done_count = [0]
+    results = run_check(website, brand, location, runs=runs, platforms=platforms,
+                        workers=workers, on_progress=show_progress,
+                        openai_model=args.openai_model, prepared=prep, deadline=deadline)
+    records, summary = results["records"], results["summary"]
 
-    def answer_one(task):
-        """Runs in a worker thread. Never raises: errors go in the record."""
-        question, name, ask, run = task
-        record = {
-            "question": question,
-            "platform": name,
-            "run": run,
-            "answer": None,
-            "brands": [],
-            "position": None,
-            "matched_as": None,        # the exact listed brand string that matched
-            "error": None,
-            "seconds": None,          # how long the answer call took, retries and waits included
-            "rate_limit_retries": 0,   # 429 retries for this answer
-        }
-        if name == "Gemini":
-            record["retries"] = 0      # Gemini 503/504/timeout retries for this answer
-        _call_stats.__dict__.clear()
-        t0 = time.perf_counter()
-        try:
-            try:
-                reply = with_rate_limit_retry(lambda: ask(question), name)
-            finally:
-                record["seconds"] = round(time.perf_counter() - t0, 2)
-                record["rate_limit_retries"] = getattr(_call_stats, "rate_limit_retries", 0)
-                if name == "Gemini":
-                    record["retries"] = getattr(_call_stats, "gemini_retries", 0)
-            # A platform may return (text, extra fields), e.g. Gemini's "searches".
-            if isinstance(reply, tuple):
-                reply, extra = reply
-                record.update(extra)
-            record["answer"] = reply
-            record["brands"] = with_rate_limit_retry(
-                lambda: extract_brands(record["answer"]), "Brand extraction")
-            record["position"], record["matched_as"] = find_brand(match_names, record["brands"])
-            mark = f"#{record['position']}" if record["position"] else "-"
-        except Exception as e:
-            record["error"] = f"{type(e).__name__}: {e}"
-            mark = "error"
-        with _print_lock:
-            done_count[0] += 1
-            print(f"  [{done_count[0]}/{len(tasks)}] {name} run {run}: {mark:<5} "
-                  f"{record['seconds']:6.1f}s  {question[:60]}", flush=True)
-        return record, mark
-
-    print(f"\nAsking {len(tasks)} answers...")
-    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        # map() returns results in the order of tasks, whatever order they finish in.
-        outcomes = list(pool.map(answer_one, tasks))
-    records = [r for r, _ in outcomes]
-
-    # Results grouped by question and platform, as before.
-    i = 0
-    for question in questions:
-        print(f"\nQUESTION: {question}")
-        for name, _ in platforms:
-            marks = [m for _, m in outcomes[i:i + RUNS_PER_QUESTION]]
-            i += RUNS_PER_QUESTION
-            print(f"  {name}: runs [{', '.join(marks)}]")
-
-    # 2. Summary. Runs with an error don't count.
-    def tally(rs):
-        ok = [r for r in rs if r["error"] is None]
-        hits = [r for r in ok if r["position"] is not None]
-        return {"named": len(hits), "answers": len(ok), "failed": len(rs) - len(ok),
-                "best_position": min((r["position"] for r in hits), default=None)}
-
-    succeeded = [r for r in records if r["error"] is None]
-    named = [r for r in succeeded if r["position"] is not None]
-    total = len(succeeded)
-    percent = round(100 * len(named) / total, 1) if total else 0.0
-    per_platform = {name: tally([r for r in records if r["platform"] == name])
-                    for name, _ in platforms}
-    per_question = [
-        {"question": q,
-         **tally([r for r in records if r["question"] == q]),
-         "per_platform": {name: tally([r for r in records
-                                       if r["question"] == q and r["platform"] == name])
-                          for name, _ in platforms}}
-        for q in questions
-    ]
-
-    summary = {
-        "runs_per_question": RUNS_PER_QUESTION,
-        "answers_succeeded": total,
-        "answers_failed": len(records) - total,
-        "answers_named": len(named),
-        "percent_named": percent,
-        "named_first": sum(1 for r in named if r["position"] == 1),
-        "per_platform": per_platform,
-        "per_question": per_question,
-        # each distinct matched brand string -> how many answers it appeared in
-        "matched_as": dict(Counter(r["matched_as"] for r in named if r.get("matched_as")).most_common()),
-    }
-
-    # Timing per platform, over every answer call (failed ones included).
-    # Calls run in parallel, so these totals add up to more than the wall time.
-    timing = {}
-    for name, _ in platforms:
-        rs = [r for r in records if r["platform"] == name and r["seconds"] is not None]
-        slowest = max(rs, key=lambda r: r["seconds"], default=None)
-        timing[name] = {
-            "answers": len(rs),
-            "total_seconds": round(sum(r["seconds"] for r in rs), 1),
-            "average_seconds": round(sum(r["seconds"] for r in rs) / len(rs), 1) if rs else None,
-            "slowest_seconds": slowest["seconds"] if slowest else None,
-            "slowest_question": slowest["question"] if slowest else None,
-            "slowest_run": slowest["run"] if slowest else None,
-            "rate_limit_retries": sum(r["rate_limit_retries"] for r in rs),
-        }
-        if name == "Gemini":
-            timing[name]["gemini_retries"] = sum(r.get("retries", 0) for r in rs)
-    summary["timing"] = timing
-    summary["workers"] = WORKERS
+    # Results grouped by question and platform (records are in that order).
+    for q in results["questions"]:
+        print(f"\nQUESTION: {q}")
+        for n in labels:
+            marks = [("timed out" if r.get("timed_out") else "error" if r["error"]
+                      else f"#{r['position']}" if r["position"] else "-")
+                     for r in records if r["question"] == q and r["platform"] == n]
+            print(f"  {n}: runs [{', '.join(marks)}]")
 
     def runs_text(t):
         s = f"{t['named']} of {t['answers']}"
+        if t.get("timed_out"):
+            s += f" ({t['timed_out']} didn't answer in time)"
         return s + (f" ({t['failed']} failed)" if t["failed"] else "")
 
-    print(f"\n=== SUMMARY for {brand} ({RUNS_PER_QUESTION} run{'' if RUNS_PER_QUESTION == 1 else 's'} per question) ===")
+    total = summary["answers_succeeded"]
+    print(f"\n=== SUMMARY for {results['brand']} ({runs} run{'' if runs == 1 else 's'} per question) ===")
     print(f"Answers that succeeded: {total}"
           + (f" ({summary['answers_failed']} failed)" if summary["answers_failed"] else ""))
-    print(f"Named in {len(named)} of {total} answers ({percent}%)")
+    if summary["answers_timed_out"]:
+        print(f"Didn't answer within {deadline}s: {summary['answers_timed_out']}")
+    print(f"Named in {summary['answers_named']} of {total} answers ({summary['percent_named']}%)")
     print(f"Named first: {summary['named_first']} time(s)")
     print("Matched as: " + (", ".join(f"{s} x{n}" for s, n in summary["matched_as"].items())
                             or "(no matches)"))
     print("Per platform: " + ", ".join(
-        f"{n} {p['named']}/{p['answers']} runs" for n, p in per_platform.items()))
+        f"{n} {p['named']}/{p['answers']} runs" for n, p in summary["per_platform"].items()))
     print("Per question:")
-    for pq in per_question:
+    for pq in summary["per_question"]:
         print(f"  {runs_text(pq)} - {pq['question']}")
         print("      " + ", ".join(f"{n} {runs_text(t)}" for n, t in pq["per_platform"].items()))
 
-    print(f"\n=== TIMING per platform ({WORKERS} calls at once, so totals overlap) ===")
-    for n, t in timing.items():
+    print(f"\n=== TIMING per platform ({workers} calls at once, so totals overlap) ===")
+    for n, t in summary["timing"].items():
         if not t["answers"]:
             continue
         line = (f"{n:<10} total {t['total_seconds']:6.1f}s | average {t['average_seconds']:5.1f}s"
@@ -808,24 +1075,16 @@ if __name__ == "__main__":
             line += f" | Gemini retries {t['gemini_retries']}"
         if t["rate_limit_retries"]:
             line += f" | 429 retries {t['rate_limit_retries']}"
+        if t["timed_out"]:
+            line += f" | timed out {t['timed_out']}"
         print(line)
 
-    # 3. Save everything for reuse.
-    results_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results.json")
-    with open(results_file, "w", encoding="utf-8") as f:
-        json.dump({
-            "brand": brand,
-            "website": website,
-            "questions_source": questions_source,
-            # detected name/location/countries/sources, the confirmed brand and location,
-            # match_names, and (if generated) summary, category, questions, pages_read
-            "profile": profile,
-            "date": datetime.now().isoformat(timespec="seconds"),
-            "models": models,  # the answer model used for each platform
-            "helper_model": OPENAI_MODEL,  # brand extraction, profile detection, question generation
-            "records": records,
-            "summary": summary,
-        }, f, ensure_ascii=False, indent=2)
-    print(f"\nSaved {len(records)} records to {results_file}")
+    # The latest check is also written to results.json, as before.
+    latest = save_results(results, os.path.join(HERE, "results.json"))
+    print(f"\nSaved {len(records)} records to {results['file']}")
+    print(f"Latest check also written to {latest}")
     mins, secs = divmod(round(time.time() - started), 60)
     print(f"Took {mins}m {secs}s")
+
+if __name__ == "__main__":
+    main()

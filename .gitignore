@@ -8,6 +8,7 @@ __pycache__/
 
 # Generated output (re-created by check.py / report.py)
 results.json
+results/
 report.html
 score-*.png
 
