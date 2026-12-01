@@ -123,6 +123,12 @@ TEMPLATE = r"""<!DOCTYPE html>
   details .answer pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 14px; }
   .empty { color: var(--muted); }
   #answers .panel { overflow-x: auto; }  /* narrow screens: scroll the table, not the page */
+  .search-tag {
+    display: inline-block; margin: 0 0 8px; padding: 2px 8px; border-radius: 999px;
+    font-size: 12px; border: 1px solid var(--line);
+  }
+  .search-tag.on { color: var(--good); border-color: rgba(74, 222, 128, .4); }
+  .search-tag.off { color: var(--muted); }
   .cell-note { font-size: 12px; font-weight: 400; color: var(--muted); margin-top: 2px; }
   details .run { margin-top: 12px; }
   details .run h4 { margin: 0 0 4px; font-size: 14px; }
@@ -615,6 +621,13 @@ TEMPLATE = r"""<!DOCTYPE html>
           const label = !r || r.error ? "didn't answer"
                       : r.position ? `named you #${r.position}` : "not named";
           box.append(el("h3", null, `${p} · ${label}`));
+          // Search label, for platforms that record it (Gemini).
+          if (r && r.searches) {
+            const s = r.searches;
+            box.append(el("span", "search-tag " + (s.used ? "on" : "off"),
+              s.used ? `Searched the web (${s.count} ${s.count === 1 ? "query" : "queries"})`
+                     : "No web search"));
+          }
           if (r && r.answer) box.append(answerBlock(r.answer));
           else box.append(el("p", "empty", r && r.error ? "Error: " + r.error : "No answer."));
           group.append(box);

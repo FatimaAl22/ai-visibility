@@ -16,10 +16,11 @@ gemini_client = genai.Client(
     http_options=types.HttpOptions(timeout=60000),  # 60 s, in milliseconds
 )
 
-OPENAI_MODEL = "gpt-4o-mini"
+OPENAI_MODEL = "gpt-4o-mini"          # brand extraction and question generation (cheap)
+OPENAI_ANSWER_MODEL = "gpt-4o-mini"   # the OpenAI answers being checked; --openai-model overrides
 GEMINI_MODEL = "gemini-3.8-flash"
 ANTHROPIC_MODEL = "claude-haiku-5-5"
-USE_GEMINI = False     # set to True to include Gemini in the checks
+USE_GEMINI = True      # set to False to leave Gemini out
 USE_ANTHROPIC = True   # set to False to leave Anthropic out
 RUNS_PER_QUESTION = 3  # AI answers vary, so ask each question this many times per platform
 GENERATE_QUESTIONS = True  # build questions from the brand's website; False = use questions.txt
@@ -37,20 +38,25 @@ SITE_SKIP_SEGMENTS = {"blog", "blogs", "news", "tag", "tags", "category", "categ
                       "author", "authors", "press", "article", "articles", "post", "posts",
                       "event", "events", "feed", "page"}
 
+GEMINI_SEARCH_TOOL = types.Tool(google_search=types.GoogleSearch())
 GEMINI_RETRIES = 3        # extra tries after a 503 or a timeout
 GEMINI_RETRY_WAIT = 10    # seconds between tries
 
-# Only create the Anthropic client when it's used, so a missing key doesn't
-# stop OpenAI-only runs. 60 s timeout, no automatic SDK retries.
-anthropic_client = (
-    anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"), timeout=60.0, max_retries=0)
-    if USE_ANTHROPIC else None
-)
+# The Anthropic client is created on first use, so a missing key doesn't stop
+# runs without Anthropic. 60 s timeout, no automatic SDK retries.
+_anthropic_client = None
+
+def anthropic_client():
+    global _anthropic_client
+    if _anthropic_client is None:
+        _anthropic_client = anthropic.Anthropic(
+            api_key=os.getenv("ANTHROPIC_API_KEY"), timeout=60.0, max_retries=0)
+    return _anthropic_client
 
 def ask_openai(question):
     r = openai_client.responses.create(
-        model=OPENAI_MODEL,
-        tools=[{"type": "web_search_preview"}],
+        model=OPENAI_ANSWER_MODEL,
+        tools=[{"type": "web_search"}],  # current tool type ("web_search_preview" is legacy)
         input=question,
     )
     return r.output_text
@@ -65,14 +71,29 @@ def _gemini_should_retry(e):
         e = e.__cause__ or e.__context__
     return False
 
+def gemini_search_info(response):
+    """Whether Google Search was used, from the response's grounding metadata.
+    Note: web_search_queries lists the queries Gemini reports (tied to cited
+    sources), so it isn't the billed search count."""
+    meta = None
+    if response.candidates:
+        meta = getattr(response.candidates[0], "grounding_metadata", None)
+    queries = list(getattr(meta, "web_search_queries", None) or [])
+    sources = len(getattr(meta, "grounding_chunks", None) or [])
+    return {"used": bool(queries or sources), "count": len(queries),
+            "queries": queries, "sources": sources}
+
 def ask_gemini(question):
+    """Returns (answer text, extra record fields)."""
     for attempt in range(1 + GEMINI_RETRIES):
         try:
             r = gemini_client.models.generate_content(
                 model=GEMINI_MODEL,
                 contents=question,
+                # Google Search grounding, as in the current Gemini docs.
+                config=types.GenerateContentConfig(tools=[GEMINI_SEARCH_TOOL]),
             )
-            return r.text
+            return r.text, {"searches": gemini_search_info(r)}
         except Exception as e:
             if attempt == GEMINI_RETRIES or not _gemini_should_retry(e):
                 raise  # reported by the question loop, which moves on
@@ -88,7 +109,7 @@ ANTHROPIC_WEB_SEARCH = {"type": "web_search_20250305", "name": "web_search", "ma
 def ask_anthropic(question):
     messages = [{"role": "user", "content": question}]
     for _ in range(3):  # a long search turn may pause; continue it at most twice
-        r = anthropic_client.messages.create(
+        r = anthropic_client().messages.create(
             model=ANTHROPIC_MODEL,
             max_tokens=4096,
             tools=[ANTHROPIC_WEB_SEARCH],
@@ -340,10 +361,42 @@ def generate_profile(website, brand, location=None, attempts=2):
         "pages_read": pages,
     }
 
+ALL_PLATFORMS = {"openai": ("OpenAI", ask_openai),
+                 "gemini": ("Gemini", ask_gemini),
+                 "anthropic": ("Anthropic", ask_anthropic)}
+
+def parse_args():
+    import argparse
+    ap = argparse.ArgumentParser(description="Check whether AI assistants name a brand.")
+    ap.add_argument("--profile-only", action="store_true",
+                    help="build and print the profile and questions, then stop "
+                         "before asking any AI platform")
+    ap.add_argument("--openai-model", metavar="NAME",
+                    help=f"model for the OpenAI answers this run (default {OPENAI_ANSWER_MODEL})")
+    ap.add_argument("--runs", type=int, metavar="N",
+                    help=f"runs per question this run (default {RUNS_PER_QUESTION})")
+    ap.add_argument("--platforms", metavar="LIST",
+                    help="comma-separated platforms to run, e.g. openai or openai,anthropic "
+                         "(default: OpenAI plus whatever USE_GEMINI / USE_ANTHROPIC turn on)")
+    args = ap.parse_args()
+    if args.runs is not None and args.runs < 1:
+        ap.error("--runs must be 1 or more")
+    if args.platforms:
+        names = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
+        unknown = [p for p in names if p not in ALL_PLATFORMS]
+        if unknown or not names:
+            ap.error(f"unknown platform(s) {unknown}; choose from {', '.join(ALL_PLATFORMS)}")
+        args.platforms = list(dict.fromkeys(names))  # keep order, drop repeats
+    return args
+
 if __name__ == "__main__":
-    # --profile-only: build and print the profile and questions, then stop
-    # before asking any AI platform (useful to review generated questions).
-    PROFILE_ONLY = "--profile-only" in sys.argv[1:]
+    args = parse_args()
+    PROFILE_ONLY = args.profile_only
+    if args.openai_model:
+        OPENAI_ANSWER_MODEL = args.openai_model
+    if args.runs:
+        RUNS_PER_QUESTION = args.runs
+    started = time.time()
 
     # Drop the invisible byte-order mark (U+FEFF) that PowerShell adds to piped text
     brand = input("Brand name: ").strip().lstrip(chr(0xFEFF)).strip()
@@ -398,11 +451,19 @@ if __name__ == "__main__":
         print("\n--profile-only: stopping before the check. No AI platform was asked.")
         raise SystemExit(0)
 
-    platforms = [("OpenAI", ask_openai)]
-    if USE_GEMINI:
-        platforms.append(("Gemini", ask_gemini))
-    if USE_ANTHROPIC:
-        platforms.append(("Anthropic", ask_anthropic))
+    if args.platforms:
+        platforms = [ALL_PLATFORMS[p] for p in args.platforms]
+    else:
+        platforms = [ALL_PLATFORMS["openai"]]
+        if USE_GEMINI:
+            platforms.append(ALL_PLATFORMS["gemini"])
+        if USE_ANTHROPIC:
+            platforms.append(ALL_PLATFORMS["anthropic"])
+    platform_models = {"OpenAI": OPENAI_ANSWER_MODEL, "Gemini": GEMINI_MODEL,
+                       "Anthropic": ANTHROPIC_MODEL}
+    models = {name: platform_models[name] for name, _ in platforms}
+    print(f"\nPlatforms: {', '.join(f'{n} ({m})' for n, m in models.items())}"
+          f" | {RUNS_PER_QUESTION} run{'' if RUNS_PER_QUESTION == 1 else 's'} per question")
 
     # 1. One record per question, platform and run.
     records = []
@@ -421,7 +482,12 @@ if __name__ == "__main__":
                     "error": None,
                 }
                 try:
-                    record["answer"] = ask(question)
+                    reply = ask(question)
+                    # A platform may return (text, extra fields), e.g. Gemini's "searches".
+                    if isinstance(reply, tuple):
+                        reply, extra = reply
+                        record.update(extra)
+                    record["answer"] = reply
                     record["brands"] = extract_brands(record["answer"])
                     record["position"] = position_of(brand, record["brands"])
                     pos = record["position"]
@@ -469,7 +535,7 @@ if __name__ == "__main__":
         s = f"{t['named']} of {t['answers']}"
         return s + (f" ({t['failed']} failed)" if t["failed"] else "")
 
-    print(f"\n=== SUMMARY for {brand} ({RUNS_PER_QUESTION} runs per question) ===")
+    print(f"\n=== SUMMARY for {brand} ({RUNS_PER_QUESTION} run{'' if RUNS_PER_QUESTION == 1 else 's'} per question) ===")
     print(f"Answers that succeeded: {total}"
           + (f" ({summary['answers_failed']} failed)" if summary["answers_failed"] else ""))
     print(f"Named in {len(named)} of {total} answers ({percent}%)")
@@ -490,7 +556,11 @@ if __name__ == "__main__":
             "questions_source": questions_source,
             "profile": profile,  # name, summary, location, category, questions (None if not generated)
             "date": datetime.now().isoformat(timespec="seconds"),
+            "models": models,  # the answer model used for each platform
+            "helper_model": OPENAI_MODEL,  # brand extraction and question generation
             "records": records,
             "summary": summary,
         }, f, ensure_ascii=False, indent=2)
     print(f"\nSaved {len(records)} records to {results_file}")
+    mins, secs = divmod(round(time.time() - started), 60)
+    print(f"Took {mins}m {secs}s")
