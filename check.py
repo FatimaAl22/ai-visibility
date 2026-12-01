@@ -1,4 +1,6 @@
-import os, re, sys, json, time
+import os, re, sys, json, time, threading
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import urllib.request
 from urllib.parse import urljoin, urlparse
 from html.parser import HTMLParser
@@ -16,8 +18,8 @@ gemini_client = genai.Client(
     http_options=types.HttpOptions(timeout=60000),  # 60 s, in milliseconds
 )
 
-OPENAI_MODEL = "gpt-4o-mini"          # brand extraction and question generation (cheap)
-OPENAI_ANSWER_MODEL = "gpt-4o-mini"   # the OpenAI answers being checked; --openai-model overrides
+OPENAI_MODEL = "gpt-4o-mini"          # brand extraction, profile detection, question generation (cheap)
+OPENAI_ANSWER_MODEL = "gpt-6-luna"    # the OpenAI answers being checked; --openai-model overrides
 GEMINI_MODEL = "gemini-3.8-flash"
 ANTHROPIC_MODEL = "claude-haiku-5-5"
 USE_GEMINI = True      # set to False to leave Gemini out
@@ -41,6 +43,23 @@ SITE_SKIP_SEGMENTS = {"blog", "blogs", "news", "tag", "tags", "category", "categ
 GEMINI_SEARCH_TOOL = types.Tool(google_search=types.GoogleSearch())
 GEMINI_RETRIES = 3        # extra tries after a 503 or a timeout
 GEMINI_RETRY_WAIT = 10    # seconds between tries
+
+WORKERS = 6               # answer calls running at once; --workers overrides
+RATE_LIMIT_RETRIES = 3    # extra tries after a 429 (rate limit), on any platform
+RATE_LIMIT_WAIT = 20      # seconds before the 1st retry; 2x, 3x for the next ones
+                          # (or the server's Retry-After, if it asks for longer)
+
+# Per-thread counters for the answer call being made in that thread.
+_call_stats = threading.local()
+_print_lock = threading.Lock()
+
+def say(*a, **k):
+    """print() that keeps lines from parallel calls from mixing."""
+    with _print_lock:
+        print(*a, **k, flush=True)
+
+def _count(name):
+    setattr(_call_stats, name, getattr(_call_stats, name, 0) + 1)
 
 # The Anthropic client is created on first use, so a missing key doesn't stop
 # runs without Anthropic. 60 s timeout, no automatic SDK retries.
@@ -97,9 +116,39 @@ def ask_gemini(question):
         except Exception as e:
             if attempt == GEMINI_RETRIES or not _gemini_should_retry(e):
                 raise  # reported by the question loop, which moves on
-            print(f"    Gemini: {type(e).__name__}, retrying in {GEMINI_RETRY_WAIT}s "
-                  f"(try {attempt + 2} of {1 + GEMINI_RETRIES})")
+            _count("gemini_retries")
+            say(f"    Gemini: {type(e).__name__}, retrying in {GEMINI_RETRY_WAIT}s "
+                f"(try {attempt + 2} of {1 + GEMINI_RETRIES})")
             time.sleep(GEMINI_RETRY_WAIT)
+
+def is_rate_limit(e):
+    """True for a 429 from any of the three SDKs."""
+    code = (getattr(e, "status_code", None) or getattr(e, "code", None)
+            or getattr(getattr(e, "response", None), "status_code", None))
+    return code == 429 or type(e).__name__ == "RateLimitError"
+
+def _retry_after(e):
+    """Seconds the server asked us to wait (Retry-After header), if any."""
+    headers = getattr(getattr(e, "response", None), "headers", None)
+    try:
+        return float(headers.get("retry-after")) if headers else None
+    except (TypeError, ValueError):
+        return None
+
+def with_rate_limit_retry(fn, label):
+    """Call fn(); on a 429 wait and try again, up to RATE_LIMIT_RETRIES times.
+    After that the error is raised, recorded by the caller, and the run moves on."""
+    for attempt in range(1 + RATE_LIMIT_RETRIES):
+        try:
+            return fn()
+        except Exception as e:
+            if attempt == RATE_LIMIT_RETRIES or not is_rate_limit(e):
+                raise
+            wait = max(RATE_LIMIT_WAIT * (attempt + 1), _retry_after(e) or 0)
+            _count("rate_limit_retries")
+            say(f"    {label}: rate limited (429), retrying in {wait:.0f}s "
+                f"(try {attempt + 2} of {1 + RATE_LIMIT_RETRIES})")
+            time.sleep(wait)
 
 # Anthropic's server-side web search tool (runs on Anthropic's servers; billed
 # per search). web_search_20250305 is the version the docs list as compatible
@@ -144,11 +193,27 @@ def extract_brands(answer):
     )
     return json.loads(r.choices[0].message.content)["brands"]
 
-def position_of(brand, brands):
+def _name_pattern(name):
+    """Whole-word, case-insensitive: "zaka" matches "Zaka", "ZAKA AI" and
+    "Zaka AI Inc." but not "Zakat". Spaces in the name match any spacing."""
+    words = r"\s+".join(re.escape(w) for w in name.split())
+    return re.compile(rf"(?<!\w){words}(?!\w)", re.I)
+
+def find_brand(names, brands):
+    """(position, exact listed brand string) of the first listed brand that
+    contains any of the names as a whole word, or (None, None).
+    names: one name or a list of names."""
+    if isinstance(names, str):
+        names = [names]
+    patterns = [_name_pattern(n) for n in names if n and n.strip()]
     for i, b in enumerate(brands, start=1):
-        if brand.lower() in b.lower():
-            return i
-    return None
+        if any(p.search(b) for p in patterns):
+            return i, b
+    return None, None
+
+def position_of(names, brands):
+    """Position only; see find_brand."""
+    return find_brand(names, brands)[0]
 
 # ---------- Question generation from the brand's website ----------
 
@@ -243,6 +308,65 @@ def fetch_site_text(website):
         raise RuntimeError("the site has almost no readable text (it may need JavaScript to load)")
     return combined, read
 
+def normalize_website(raw):
+    """"zaka.ai", "www.zaka.ai" or "https://www.zaka.ai/about" -> "www.zaka.ai" / "zaka.ai"."""
+    host = raw.strip().split("://", 1)[-1].split("/", 1)[0].split("?", 1)[0]
+    return host.split("@")[-1].split(":", 1)[0].lower().strip(".")
+
+def domain_stem(website):
+    """The domain name without www. and the extension: "www.zaka.ai" -> "zaka"."""
+    return website.removeprefix("www.").split(".")[0]
+
+IDENTITY_PROMPT = """Search the web for the company whose website is {website}.
+Text from its website is included below, use it too.
+Reply with JSON only, no other text, in this shape:
+{{
+  "name": "the company's official name",
+  "city": "the city where it is based, or null if you can't find it",
+  "country": "the country where it is based, or null if you can't find it",
+  "countries_served": ["countries it serves", "..."],
+  "sources": ["URLs of the pages you used", "..."]
+}}
+Only state what the sources support; use null or [] when unsure.
+
+Website text:
+{site_text}"""
+
+def _json_from_text(text):
+    """The JSON object in a reply, even if wrapped in ```json fences or prose."""
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        raise ValueError("the reply contained no JSON")
+    return json.loads(text[start:end + 1])
+
+def detect_identity(website, site_text=""):
+    """One OpenAI call with web search: official name, base city and country,
+    countries served, and the pages used. Uses the cheaper OPENAI_MODEL."""
+    r = openai_client.responses.create(
+        model=OPENAI_MODEL,
+        tools=[{"type": "web_search"}],
+        input=IDENTITY_PROMPT.format(website=website,
+                                     site_text=(site_text or "(could not be read)")[:SITE_MAX_CHARS]),
+    )
+    d = _json_from_text(r.output_text)
+
+    def clean(v):
+        return " ".join(v.split()) if isinstance(v, str) and v.strip() and v.strip().lower() != "null" else None
+
+    city, country = clean(d.get("city")), clean(d.get("country"))
+    location = ", ".join(p for p in (city, country) if p) or None
+    served = [clean(c) for c in d.get("countries_served") or [] if clean(c)]
+    # Sources: those the model listed plus the pages web search actually cited.
+    sources = [s for s in d.get("sources") or [] if isinstance(s, str) and s.startswith("http")]
+    for item in r.output:
+        for part in getattr(item, "content", None) or []:
+            for a in getattr(part, "annotations", None) or []:
+                if getattr(a, "type", "") == "url_citation" and a.url not in sources:
+                    sources.append(a.url)
+    sources = list(dict.fromkeys(re.sub(r"[?&]utm_source=openai$", "", s) for s in sources))
+    return {"name": clean(d.get("name")), "location": location,
+            "countries_served": served, "sources": sources}
+
 PROFILE_PROMPT = """You are helping test whether AI assistants recommend a company.
 Below is text from the company's website. Reply with JSON only, in this shape:
 {
@@ -295,17 +419,21 @@ def _question_problems(q, location):
             problems.append(f"doesn't name the location ({location})")
     return problems
 
-def generate_profile(website, brand, location=None, attempts=2):
+def generate_profile(website, brand, location=None, attempts=2, site=None):
     """Returns the profile dict. Raises with a reason if anything is off.
-    location: the user's own "City, Country"; None = take it from the site.
+    location: the confirmed "City, Country", or None when it's unknown (then
+    no location is used). site: (text, pages) already read, else it is read here.
     If the questions break a rule, the model is asked once more with the
     problems listed, before giving up."""
-    text, pages = fetch_site_text(website)
+    text, pages = site or fetch_site_text(website)
     messages = [{"role": "system", "content": PROFILE_PROMPT}]
     if location:
         messages.append({"role": "system", "content":
             f'The company\'s location is "{location}". Use exactly this as "location" '
             "and name this place in every question."})
+    else:
+        messages.append({"role": "system", "content":
+            'The company\'s location is unknown: set "location" to null.'})
     messages.append({"role": "user", "content": text})
 
     banned = {brand.lower(), website.lower(), website.lower().removeprefix("www.").split(".")[0]}
@@ -326,7 +454,7 @@ def generate_profile(website, brand, location=None, attempts=2):
                 and all(isinstance(q, str) and q.strip() for q in qs)):
             raise ValueError("the reply didn't contain exactly 6 questions")
         qs = [" ".join(q.split()) for q in qs]
-        loc = location or (p.get("location") or None)
+        loc = location  # never guessed here: detected/confirmed beforehand, or empty
 
         # The questions must not give the answer away, and must follow the rules.
         names = banned | ({p["name"].strip().lower()} if isinstance(p.get("name"), str)
@@ -355,7 +483,6 @@ def generate_profile(website, brand, location=None, attempts=2):
         "name": p.get("name"),
         "summary": p.get("summary"),
         "location": loc,
-        "location_source": "user" if location else ("website" if loc else None),
         "category": p.get("category"),
         "questions": qs,
         "pages_read": pages,
@@ -375,12 +502,16 @@ def parse_args():
                     help=f"model for the OpenAI answers this run (default {OPENAI_ANSWER_MODEL})")
     ap.add_argument("--runs", type=int, metavar="N",
                     help=f"runs per question this run (default {RUNS_PER_QUESTION})")
+    ap.add_argument("--workers", type=int, metavar="N",
+                    help=f"answer calls running at once (default {WORKERS})")
     ap.add_argument("--platforms", metavar="LIST",
                     help="comma-separated platforms to run, e.g. openai or openai,anthropic "
                          "(default: OpenAI plus whatever USE_GEMINI / USE_ANTHROPIC turn on)")
     args = ap.parse_args()
     if args.runs is not None and args.runs < 1:
         ap.error("--runs must be 1 or more")
+    if args.workers is not None and args.workers < 1:
+        ap.error("--workers must be 1 or more")
     if args.platforms:
         names = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
         unknown = [p for p in names if p not in ALL_PLATFORMS]
@@ -396,43 +527,101 @@ if __name__ == "__main__":
         OPENAI_ANSWER_MODEL = args.openai_model
     if args.runs:
         RUNS_PER_QUESTION = args.runs
+    if args.workers:
+        WORKERS = args.workers
     started = time.time()
 
-    # Drop the invisible byte-order mark (U+FEFF) that PowerShell adds to piped text
-    brand = input("Brand name: ").strip().lstrip(chr(0xFEFF)).strip()
-    if not brand:
-        raise SystemExit("No brand name given.")
+    def ask(prompt):
+        # Drop the invisible byte-order mark (U+FEFF) that PowerShell adds to piped text
+        try:
+            text = input(prompt)
+        except EOFError:
+            text = ""
+        return " ".join(text.lstrip(chr(0xFEFF)).split())
 
-    # Website is optional; keep just the domain (e.g. "https://www.zaka.ai/about" -> "www.zaka.ai").
-    website = input("Brand website (e.g. zaka.ai, optional): ").strip().lstrip(chr(0xFEFF)).strip()
-    website = website.split("://", 1)[-1].split("/", 1)[0].lower()
+    # The website is the only required input; keep just the host name.
+    website = normalize_website(ask("Brand website (e.g. zaka.ai): "))
+    if not website or "." not in website:
+        raise SystemExit("No valid website given.")
+    stem = domain_stem(website)
 
-    # Location is optional; blank = take it from the website.
-    location = input("Location (city, country), or press Enter to detect it: ").strip().lstrip(chr(0xFEFF)).strip()
-    location = " ".join(location.split()) or None
+    # Read the site once: used for detection and for the questions.
+    print(f"\nReading {website}...")
+    site = None
+    try:
+        site = fetch_site_text(website)
+    except Exception as e:
+        print(f"*** Couldn't read the website: {e}")
+
+    # Detect the name and location with one web-search call.
+    print("Detecting the company's name and location (OpenAI web search)...")
+    detected = {"name": None, "location": None, "countries_served": [], "sources": []}
+    try:
+        detected = detect_identity(website, site[0] if site else "")
+    except Exception as e:
+        print(f"*** Detection failed: {type(e).__name__}: {e}")
+
+    print("\n=== DETECTED ===")
+    print(f"Name:             {detected['name'] or '(not found)'}")
+    print(f"Based in:         {detected['location'] or '(not found)'}")
+    print(f"Countries served: {', '.join(detected['countries_served']) or '(not found)'}")
+    print("Sources:")
+    for s in detected["sources"] or ["(none)"]:
+        print(f"  {s}")
+
+    # Enter accepts what was detected; anything typed replaces it.
+    default_name = detected["name"] or stem.capitalize()
+    brand = ask(f"\nBrand name [{default_name}] (Enter to accept, or type another): ") or default_name
+    if detected["location"]:
+        location = ask(f"Location [{detected['location']}] (Enter to accept, or type another): ") \
+                   or detected["location"]
+        location_source = "detected" if location == detected["location"] else "user"
+    else:
+        print("The location couldn't be found.")
+        location = ask("Location (city, country), or Enter to leave it empty: ") or None
+        location_source = "user" if location else None
+
+    # The brand counts as named if an answer lists the name or the domain stem
+    # ("zaka" also matches "Zaka AI"). Very short stems would match too much.
+    match_names = list(dict.fromkeys(n.lower() for n in (brand, stem if len(stem) >= 3 else "") if n))
+    print(f"Counting the brand as named when an answer lists: {' or '.join(match_names)}")
+
+    detection = {
+        "detected_name": detected["name"],
+        "detected_location": detected["location"],
+        "countries_served": detected["countries_served"],
+        "detection_sources": detected["sources"],
+        "brand": brand,
+        "location": location,
+        "location_source": location_source,
+        "match_names": match_names,
+    }
 
     # Questions: generated from the website, or questions.txt as the fallback.
     profile, questions_source = None, "questions.txt"
     if not GENERATE_QUESTIONS:
         print("\nGENERATE_QUESTIONS is False: using questions.txt.")
-    elif not website:
-        print("\nNo website given: can't generate questions, using questions.txt.")
+    elif not site:
+        print("\nThe website couldn't be read: using questions.txt.")
     else:
-        print(f"\nReading {website} to generate questions...")
+        print("\nGenerating questions...")
         try:
-            profile = generate_profile(website, brand, location)
+            profile = generate_profile(website, brand, location, site=site)
             questions_source = "generated"
         except Exception as e:
             print(f"\n*** Couldn't generate questions: {e}")
             print("*** Falling back to questions.txt.")
+    # The detection is saved in the profile even when the questions came from questions.txt.
+    profile = {**(profile or {"pages_read": site[1] if site else []}), **detection}
 
-    if profile:
+    if questions_source == "generated":
         questions = profile["questions"]
         print("\n=== PROFILE ===")
-        print(f"Name:     {profile['name']}")
+        print(f"Name:     {profile['brand']}")
         print(f"Summary:  {profile['summary']}")
-        print(f"Location: {profile['location'] or '(unclear)'}"
-              + (f"  (from {profile['location_source']})" if profile["location_source"] else ""))
+        print(f"Location: {profile['location'] or '(empty)'}"
+              + (f"  ({profile['location_source']})" if profile["location_source"] else ""))
+        print(f"Serves:   {', '.join(profile['countries_served']) or '(unknown)'}")
         print(f"Category: {profile['category']}")
         print("Pages read:")
         for u in profile["pages_read"]:
@@ -463,40 +652,77 @@ if __name__ == "__main__":
                        "Anthropic": ANTHROPIC_MODEL}
     models = {name: platform_models[name] for name, _ in platforms}
     print(f"\nPlatforms: {', '.join(f'{n} ({m})' for n, m in models.items())}"
-          f" | {RUNS_PER_QUESTION} run{'' if RUNS_PER_QUESTION == 1 else 's'} per question")
+          f" | {RUNS_PER_QUESTION} run{'' if RUNS_PER_QUESTION == 1 else 's'} per question"
+          f" | {WORKERS} call{'' if WORKERS == 1 else 's'} at once")
+    if any(n == "Anthropic" for n, _ in platforms):
+        anthropic_client()  # create it once here, not from several threads at the same time
 
-    # 1. One record per question, platform and run.
-    records = []
+    # 1. One record per question, platform and run, in that order.
+    tasks = [(question, name, ask, run)
+             for question in questions
+             for name, ask in platforms
+             for run in range(1, RUNS_PER_QUESTION + 1)]
+    done_count = [0]
+
+    def answer_one(task):
+        """Runs in a worker thread. Never raises: errors go in the record."""
+        question, name, ask, run = task
+        record = {
+            "question": question,
+            "platform": name,
+            "run": run,
+            "answer": None,
+            "brands": [],
+            "position": None,
+            "matched_as": None,        # the exact listed brand string that matched
+            "error": None,
+            "seconds": None,          # how long the answer call took, retries and waits included
+            "rate_limit_retries": 0,   # 429 retries for this answer
+        }
+        if name == "Gemini":
+            record["retries"] = 0      # Gemini 503/504/timeout retries for this answer
+        _call_stats.__dict__.clear()
+        t0 = time.perf_counter()
+        try:
+            try:
+                reply = with_rate_limit_retry(lambda: ask(question), name)
+            finally:
+                record["seconds"] = round(time.perf_counter() - t0, 2)
+                record["rate_limit_retries"] = getattr(_call_stats, "rate_limit_retries", 0)
+                if name == "Gemini":
+                    record["retries"] = getattr(_call_stats, "gemini_retries", 0)
+            # A platform may return (text, extra fields), e.g. Gemini's "searches".
+            if isinstance(reply, tuple):
+                reply, extra = reply
+                record.update(extra)
+            record["answer"] = reply
+            record["brands"] = with_rate_limit_retry(
+                lambda: extract_brands(record["answer"]), "Brand extraction")
+            record["position"], record["matched_as"] = find_brand(match_names, record["brands"])
+            mark = f"#{record['position']}" if record["position"] else "-"
+        except Exception as e:
+            record["error"] = f"{type(e).__name__}: {e}"
+            mark = "error"
+        with _print_lock:
+            done_count[0] += 1
+            print(f"  [{done_count[0]}/{len(tasks)}] {name} run {run}: {mark:<5} "
+                  f"{record['seconds']:6.1f}s  {question[:60]}", flush=True)
+        return record, mark
+
+    print(f"\nAsking {len(tasks)} answers...")
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        # map() returns results in the order of tasks, whatever order they finish in.
+        outcomes = list(pool.map(answer_one, tasks))
+    records = [r for r, _ in outcomes]
+
+    # Results grouped by question and platform, as before.
+    i = 0
     for question in questions:
         print(f"\nQUESTION: {question}")
-        for name, ask in platforms:
-            results = []
-            for run in range(1, RUNS_PER_QUESTION + 1):
-                record = {
-                    "question": question,
-                    "platform": name,
-                    "run": run,
-                    "answer": None,
-                    "brands": [],
-                    "position": None,
-                    "error": None,
-                }
-                try:
-                    reply = ask(question)
-                    # A platform may return (text, extra fields), e.g. Gemini's "searches".
-                    if isinstance(reply, tuple):
-                        reply, extra = reply
-                        record.update(extra)
-                    record["answer"] = reply
-                    record["brands"] = extract_brands(record["answer"])
-                    record["position"] = position_of(brand, record["brands"])
-                    pos = record["position"]
-                    results.append(f"#{pos}" if pos else "-")
-                except Exception as e:
-                    record["error"] = f"{type(e).__name__}: {e}"
-                    results.append("error")
-                records.append(record)
-            print(f"  {name}: runs [{', '.join(results)}]")
+        for name, _ in platforms:
+            marks = [m for _, m in outcomes[i:i + RUNS_PER_QUESTION]]
+            i += RUNS_PER_QUESTION
+            print(f"  {name}: runs [{', '.join(marks)}]")
 
     # 2. Summary. Runs with an error don't count.
     def tally(rs):
@@ -529,7 +755,29 @@ if __name__ == "__main__":
         "named_first": sum(1 for r in named if r["position"] == 1),
         "per_platform": per_platform,
         "per_question": per_question,
+        # each distinct matched brand string -> how many answers it appeared in
+        "matched_as": dict(Counter(r["matched_as"] for r in named if r.get("matched_as")).most_common()),
     }
+
+    # Timing per platform, over every answer call (failed ones included).
+    # Calls run in parallel, so these totals add up to more than the wall time.
+    timing = {}
+    for name, _ in platforms:
+        rs = [r for r in records if r["platform"] == name and r["seconds"] is not None]
+        slowest = max(rs, key=lambda r: r["seconds"], default=None)
+        timing[name] = {
+            "answers": len(rs),
+            "total_seconds": round(sum(r["seconds"] for r in rs), 1),
+            "average_seconds": round(sum(r["seconds"] for r in rs) / len(rs), 1) if rs else None,
+            "slowest_seconds": slowest["seconds"] if slowest else None,
+            "slowest_question": slowest["question"] if slowest else None,
+            "slowest_run": slowest["run"] if slowest else None,
+            "rate_limit_retries": sum(r["rate_limit_retries"] for r in rs),
+        }
+        if name == "Gemini":
+            timing[name]["gemini_retries"] = sum(r.get("retries", 0) for r in rs)
+    summary["timing"] = timing
+    summary["workers"] = WORKERS
 
     def runs_text(t):
         s = f"{t['named']} of {t['answers']}"
@@ -540,12 +788,27 @@ if __name__ == "__main__":
           + (f" ({summary['answers_failed']} failed)" if summary["answers_failed"] else ""))
     print(f"Named in {len(named)} of {total} answers ({percent}%)")
     print(f"Named first: {summary['named_first']} time(s)")
+    print("Matched as: " + (", ".join(f"{s} x{n}" for s, n in summary["matched_as"].items())
+                            or "(no matches)"))
     print("Per platform: " + ", ".join(
         f"{n} {p['named']}/{p['answers']} runs" for n, p in per_platform.items()))
     print("Per question:")
     for pq in per_question:
         print(f"  {runs_text(pq)} - {pq['question']}")
         print("      " + ", ".join(f"{n} {runs_text(t)}" for n, t in pq["per_platform"].items()))
+
+    print(f"\n=== TIMING per platform ({WORKERS} calls at once, so totals overlap) ===")
+    for n, t in timing.items():
+        if not t["answers"]:
+            continue
+        line = (f"{n:<10} total {t['total_seconds']:6.1f}s | average {t['average_seconds']:5.1f}s"
+                f" | slowest {t['slowest_seconds']:5.1f}s (run {t['slowest_run']}: "
+                f"{t['slowest_question'][:50]})")
+        if n == "Gemini":
+            line += f" | Gemini retries {t['gemini_retries']}"
+        if t["rate_limit_retries"]:
+            line += f" | 429 retries {t['rate_limit_retries']}"
+        print(line)
 
     # 3. Save everything for reuse.
     results_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results.json")
@@ -554,10 +817,12 @@ if __name__ == "__main__":
             "brand": brand,
             "website": website,
             "questions_source": questions_source,
-            "profile": profile,  # name, summary, location, category, questions (None if not generated)
+            # detected name/location/countries/sources, the confirmed brand and location,
+            # match_names, and (if generated) summary, category, questions, pages_read
+            "profile": profile,
             "date": datetime.now().isoformat(timespec="seconds"),
             "models": models,  # the answer model used for each platform
-            "helper_model": OPENAI_MODEL,  # brand extraction and question generation
+            "helper_model": OPENAI_MODEL,  # brand extraction, profile detection, question generation
             "records": records,
             "summary": summary,
         }, f, ensure_ascii=False, indent=2)

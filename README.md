@@ -37,8 +37,10 @@ is only needed if you turn Gemini on (see below).
 ## Run
 
 1. Put your questions in `questions.txt`, one per line.
-2. Run the check. It asks for the brand name and the brand's website
-   (the website is optional and is used for the logo in the report):
+2. Run the check. It asks only for the brand's website (`zaka.ai`,
+   `www.zaka.ai` or a full `https://` address), then detects the company's
+   name and location with OpenAI web search. Press Enter to accept them or
+   type your own:
 
    ```powershell
    python check.py
