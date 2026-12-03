@@ -116,7 +116,19 @@ TEMPLATE = r"""<!DOCTYPE html>
   .tally.us { border-color: var(--accent); }
   .tally.them { border-color: var(--warn); }
   table.vs td, table.where td { border-top: 1px solid var(--line); }
-  table.vs td:first-child { min-width: 220px; }
+  table.vs td.vs-q { min-width: 220px; }
+  /* Each cell: one line per side, "● 2/3", stacked so columns stay narrow. */
+  .vs-line { display: flex; align-items: center; gap: 2px; white-space: nowrap; line-height: 1.6; }
+  .vs-count { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .gap-note { display: inline; font-weight: 400; }
+  .excluded { margin: 12px 0 0; }
+  @media (max-width: 600px) {
+    table.vs td.vs-q { min-width: 96px; font-size: 13px; overflow-wrap: anywhere; }
+    table.vs th, table.vs td { padding: 8px 3px; }
+    table.vs th { font-size: 12px; }
+    .vs-count { font-size: 11px; }
+    .dot { width: 10px; height: 10px; margin-right: 3px; }
+  }
   .dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%;
          margin-right: 5px; vertical-align: middle; border: 2px solid; }
   .dot.us { border-color: var(--accent); }
@@ -124,6 +136,29 @@ TEMPLATE = r"""<!DOCTYPE html>
   .dot.us.on { background: var(--accent); }
   .dot.them.on { background: var(--warn); }
   .legend { margin-top: 10px; }
+
+  /* Your story */
+  .story-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+  .story-card { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .story-card .name { color: var(--muted); font-size: 13px; }
+  .story-card p { margin: 6px 0 0; }
+  .story-rating { font-size: 17px; font-weight: 600; margin: 16px 0 4px; }
+  .story-rating.full { color: var(--good); }
+  .story-rating.part { color: var(--warn); }
+  .story-rating.little { color: var(--bad); }
+  .story-list { margin-top: 16px; padding-left: 14px; border-left: 4px solid var(--line); }
+  .story-list.ok { border-color: var(--good); }
+  .story-list.warning { border-color: var(--warn); }
+  .story-list.problem { border-color: var(--bad); }
+  .story-list.grey { border-color: #6b7280; }
+  .story-list h3 { margin: 0 0 6px; font-size: 15px; }
+  .story-list.ok h3 { color: var(--good); }
+  .story-list.warning h3 { color: var(--warn); }
+  .story-list.problem h3 { color: var(--bad); }
+  .story-list.grey h3 { color: var(--muted); }
+  .story-list ul { margin: 0; padding-left: 18px; }
+  .story-list li { margin: 0 0 10px; overflow-wrap: anywhere; }
+  .story-list a { color: var(--muted); }
 
   /* Can AI read your site? */
   .crawl-verdict { font-size: 18px; font-weight: 600; margin: 0 0 12px; display: flex; gap: 10px; align-items: center; }
@@ -272,7 +307,7 @@ TEMPLATE = r"""<!DOCTYPE html>
   dateP.textContent = "Checked on " +
     (isNaN(d) ? data.date : d.toLocaleString(undefined, { dateStyle: "long", timeStyle: "short" }));
   if (data.website) {
-    dateP.append(" Â· ");
+    dateP.append(" · ");
     const a = el("a", null, data.website);
     a.href = "https://" + data.website;
     a.target = "_blank"; a.rel = "noopener";
@@ -311,7 +346,7 @@ TEMPLATE = r"""<!DOCTYPE html>
   ];
   const builders = { score: buildScore, customer: buildCustomer, answers: buildAnswers,
                      recommends: buildRecommends, competitor: buildCompetitor, where: buildWhere,
-                     readable: buildReadable };
+                     readable: buildReadable, story: buildStory };
 
   const main = document.getElementById("sections");
   const track = document.getElementById("track");
@@ -577,7 +612,7 @@ TEMPLATE = r"""<!DOCTYPE html>
     panel.querySelector(".big").textContent =
       `AI named you in ${s.answers_named} of ${s.answers_succeeded} answers`;
     panel.querySelector(".small").textContent = `Named first in ${s.named_first} answer(s)` +
-      (s.answers_timed_out ? ` Â· ${s.answers_timed_out} didn't answer in time (not counted)` : "");
+      (s.answers_timed_out ? ` · ${s.answers_timed_out} didn't answer in time (not counted)` : "");
 
     const tallies = el("div", "tallies");
     for (const name of platforms) {
@@ -598,8 +633,8 @@ TEMPLATE = r"""<!DOCTYPE html>
       const list = el("ul");
       for (const j of joint) {
         const li = el("li");
-        li.append(el("strong", null, `â€œ${j.brand}â€`),
-          ` with ${j.with.join(", ")} Â· ${j.platform}, run ${j.run}, #${j.position} Â· `,
+        li.append(el("strong", null, `“${j.brand}”`),
+          ` with ${j.with.join(", ")} · ${j.platform}, run ${j.run}, #${j.position} · `,
           el("span", "cell-note", j.question));
         list.append(li);
       }
@@ -673,6 +708,7 @@ TEMPLATE = r"""<!DOCTYPE html>
       list.append(li);
     }
     panel.append(list);
+    excludedNote(A, panel);
     sec.append(panel);
   }
 
@@ -683,6 +719,7 @@ TEMPLATE = r"""<!DOCTYPE html>
     const panel = el("div", "panel");
     if (!t) {
       panel.append(el("p", null, "No other company was named in these answers."));
+      excludedNote(A, panel);
       return sec.append(panel);
     }
     const head = el("div", "versus");
@@ -695,30 +732,38 @@ TEMPLATE = r"""<!DOCTYPE html>
     panel.append(head);
     if (A.we_beat_everyone)
       panel.append(el("p", "verdict named", "You were named in more answers than any other company."));
-    panel.append(el("p", "verdict " + (t.biggest_gap ? "notnamed" : "named"),
-      t.biggest_gap ? `They beat you most on: ${t.biggest_gap.question}`
-                    : `${t.name} doesn't beat you on any question.`));
+    const gap = t.biggest_gap;
+    const beat = el("p", "verdict " + (gap ? "notnamed" : "named"),
+      gap ? `They beat you most on: ${gap.question}` : `${t.name} doesn't beat you on any question.`);
+    if (gap) {
+      beat.append(" ", el("span", "cell-note gap-note",
+        `(them ${gap.them}, you ${gap.us} answers${gap.margin === 1 ? ", a small difference" : ""})`));
+    }
+    panel.append(beat);
 
-    // One row per question; a pair of dots per platform (filled = named).
+    // One row per question; per platform, a dot and "named runs / runs" for each side.
     const wrap = el("div", "scroll-x");
     const table = el("table", "vs");
     const hr = el("tr"); hr.append(el("th", null, "Question"));
     for (const p of A.platforms) hr.append(el("th", null, p));
     const thead = el("thead"); thead.append(hr);
     const tbody = el("tbody");
-    const dot = (n, total, cls, who) => {
+    const mark = (n, total, cls, who) => {
+      const line = el("span", "vs-line");
       const d = el("span", "dot " + cls + (n ? " on" : ""));
-      d.title = `${who}: named in ${n} of ${total}`;
-      d.setAttribute("aria-label", d.title);
-      return d;
+      const label = `${who}: named in ${n} of ${total} run${total === 1 ? "" : "s"}`;
+      line.title = label;
+      line.setAttribute("aria-label", label);
+      line.append(d, el("span", "vs-count", `${n}/${total}`));
+      return line;
     };
     for (const row of t.grid) {
       const tr = el("tr");
-      tr.append(el("td", null, row.question));
+      tr.append(el("td", "vs-q", row.question));
       for (const p of A.platforms) {
         const c = row.platforms[p];
-        const td = el("td");
-        td.append(dot(c.us, c.answers, "us", "You"), dot(c.them, c.answers, "them", t.name));
+        const td = el("td", "vs-cell");
+        td.append(mark(c.us, c.answers, "us", "You"), mark(c.them, c.answers, "them", t.name));
         tr.append(td);
       }
       tbody.append(tr);
@@ -728,8 +773,19 @@ TEMPLATE = r"""<!DOCTYPE html>
     const legend = el("p", "cell-note legend");
     legend.append(el("span", "dot us on"), " you   ", el("span", "dot them on"), ` ${t.name}   `,
                   "(filled = named, empty = not named)");
-    panel.append(wrap, legend);
+    const runs = A.runs_per_question;
+    const note = el("p", "cell-note",
+      "Each cell counts the runs (out of the number of runs per question) in which the company was named." +
+      (runs ? ` This check asked each question ${runs} time${runs === 1 ? "" : "s"} per platform.` : ""));
+    panel.append(wrap, legend, note);
+    excludedNote(A, panel);
     sec.append(panel);
+  }
+
+  // Companies left out on request (EXCLUDED_COMPETITORS / --exclude).
+  function excludedNote(A, panel) {
+    if (A.excluded && A.excluded.length)
+      panel.append(el("p", "cell-note excluded", "Excluded from the comparison: " + A.excluded.join(", ")));
   }
 
   function buildWhere(sec) {
@@ -739,6 +795,7 @@ TEMPLATE = r"""<!DOCTYPE html>
     const panel = el("div", "panel");
     if (!top5.length) {
       panel.append(el("p", null, "No other company was named in these answers."));
+      excludedNote(A, panel);
       return sec.append(panel);
     }
     const wrap = el("div", "scroll-x");
@@ -768,6 +825,75 @@ TEMPLATE = r"""<!DOCTYPE html>
     table.append(thead, tbody);
     wrap.append(table);
     panel.append(wrap);
+    excludedNote(A, panel);
+    sec.append(panel);
+  }
+
+  // ---------- Your story (from data.story) ----------
+  function buildStory(sec) {
+    const st = data.story;
+    const panel = el("div", "panel");
+    if (!st || st.error) {
+      panel.append(el("p", "soon", st && st.error
+        ? "Your story couldn't be compared for this check."
+        : "No story comparison for this check yet. Run: python check.py --restory results/" +
+          (data.id || "<id>") + ".json"));
+      return sec.append(panel);
+    }
+    if (st.status === "not_enough") {
+      panel.append(el("p", null, "AI named you in too few answers to compare your story."));
+      return sec.append(panel);
+    }
+    const cards = el("div", "story-cards");
+    for (const [title, text] of [["Your website says", st.website_says], ["AI says", st.ai_says]]) {
+      const c = el("div", "story-card");
+      c.append(el("div", "name", title), el("p", null, text || "-"));
+      cards.append(c);
+    }
+    const RATING = { full: "AI tells the full story of your business.",
+                     part: "AI tells part of your story.",
+                     little: "AI tells little of your story." };
+    panel.append(cards, el("p", "story-rating " + (st.rating || ""), RATING[st.rating] || ""));
+
+    const LISTS = [
+      ["gets_right", "Gets right", "ok"],
+      ["leaves_out", "Leaves out", "warning"],
+      ["gets_wrong", "Gets wrong", "problem"],
+      ["not_on_site", "AI says, not stated on your site", "grey"],
+    ];
+    for (const [key, title, cls] of LISTS) {
+      const items = st[key] || [];
+      const box = el("div", "story-list " + cls);
+      box.append(el("h3", null, `${title} (${items.length})`));
+      if (!items.length) {
+        box.append(el("p", "cell-note", key === "gets_wrong" ? "Nothing an AI said contradicts your website."
+                                                             : "Nothing here."));
+      }
+      const ul = el("ul");
+      for (const it of items) {
+        const li = el("li");
+        li.append(el("div", null, it.text));
+        if (it.site_says) li.append(el("div", "cell-note", "Your site says: " + it.site_says));
+        if (key === "leaves_out" && it.page) {
+          const note = el("div", "cell-note", "On your site: ");
+          const a = el("a", null, it.page); a.href = it.page; a.target = "_blank"; a.rel = "noopener";
+          note.append(a); li.append(note);
+        }
+        // Where the AI said it: platform and question, with the quote on hover.
+        const seen = new Set();
+        for (const ev of it.evidence || []) {
+          const k = ev.platform + "|" + ev.question;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          const n = el("div", "cell-note", `${ev.platform} · ${ev.question}`);
+          n.title = ev.quote;
+          li.append(n);
+        }
+        ul.append(li);
+      }
+      box.append(ul);
+      panel.append(box);
+    }
     sec.append(panel);
   }
 
@@ -860,7 +986,7 @@ TEMPLATE = r"""<!DOCTYPE html>
           const box = el("div", "answer");
           const label = !r || r.error ? "didn't answer"
                       : r.position ? `named you #${r.position}` : "not named";
-          box.append(el("h3", null, `${p} Â· ${label}`));
+          box.append(el("h3", null, `${p} · ${label}`));
           // Search label, for platforms that record it (Gemini).
           if (r && r.searches) {
             const s = r.searches;

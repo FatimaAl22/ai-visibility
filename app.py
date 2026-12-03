@@ -40,6 +40,7 @@ STAGE_WORDS = {
     check.STAGE_ASKING: "Asking the AI platforms",
     check.STAGE_ANSWER: "Asking the AI platforms",
     check.STAGE_ANALYZING: "Comparing competitors",
+    check.STAGE_STORY: "Comparing your story",
     check.STAGE_SAVING: "Saving the results",
 }
 

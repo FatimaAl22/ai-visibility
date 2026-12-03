@@ -27,6 +27,10 @@ USE_GEMINI = True      # set to False to leave Gemini out
 USE_ANTHROPIC = True   # set to False to leave Anthropic out
 RUNS_PER_QUESTION = 3  # AI answers vary, so ask each question this many times per platform
 GENERATE_QUESTIONS = True  # build questions from the brand's website; False = use questions.txt
+# Companies to leave out of the competitor analysis (e.g. a partner), matched
+# without regard to case against each company's name and its merged variants.
+# --exclude "Name" adds to this for one run (or one --reanalyze).
+EXCLUDED_COMPETITORS = []
 
 SITE_TIMEOUT = 15          # seconds per page
 SITE_MAX_PAGES = 3         # internal pages to read besides the homepage
@@ -551,6 +555,7 @@ STAGE_QUESTIONS = "generating_questions"
 STAGE_ASKING = "asking_platforms"
 STAGE_ANSWER = "answer_done"        # after every finished answer
 STAGE_ANALYZING = "analyzing_competitors"
+STAGE_STORY = "comparing_story"
 STAGE_SAVING = "saving"
 
 _notify_lock = threading.RLock()  # on_progress calls never overlap, from any thread
@@ -1163,6 +1168,239 @@ def crawl_check(website):
             "checks": checks, "crawlers": crawlers, "requests": budget.used,
             "created": datetime.now().isoformat(timespec="seconds")}
 
+# ---------- "Your story": how the website and the AIs describe the company ----------
+
+STORY_MODEL = "gpt-6-luna"     # one call per check, no web search
+STORY_MAX_SNIPPETS = 15
+STORY_MIN_NAMED = 3            # fewer answers naming us than this: not enough to compare
+STORY_SNIPPET_CHARS = 500
+
+STORY_PROMPT = """You compare how a company describes itself on its website with how AI
+assistants describe it. You get the website text (pages labelled [P1], [P2], ...) and
+numbered snippets from AI answers that mention the company ([S1], [S2], ...).
+
+Reply with JSON only, in this shape:
+{
+  "website_says": "one sentence summarising how the website describes the company",
+  "ai_says": "one sentence summarising how the AI snippets describe it",
+  "gets_right":  [{"text": "...", "snippets": [1, 4]}],
+  "leaves_out":  [{"text": "...", "page": 1}],
+  "gets_wrong":  [{"text": "...", "snippets": [2], "site_says": "what the site states instead", "page": 1}],
+  "not_on_site": [{"text": "...", "snippets": [3]}],
+  "rating": "full" | "part" | "little"
+}
+Rules:
+- gets_right: facts stated by BOTH the website and at least one snippet.
+- leaves_out: important things the website says that NO snippet mentions; give the page number.
+- gets_wrong: ONLY where a snippet clearly CONTRADICTS the website (e.g. a different city,
+  founding year, or offering the site says it doesn't have). Say what the site states instead.
+- not_on_site: things snippets say that the website doesn't state either way. These are
+  NOT wrong; never put them in gets_wrong.
+- Every item must cite the snippet numbers (or the page number for leaves_out) that show it.
+- rating: how much of the website's story the AIs tell: "full", "part" or "little".
+- Short plain items, at most 8 per list. Don't invent facts that are in neither source."""
+
+def _story_name_patterns(data):
+    names = list(_match_names_of(data))
+    matched = {r.get("matched_as") for r in data.get("records", []) if r.get("matched_as")}
+    # The matched strings themselves ("ZAKA AI") are searched for too.
+    return [_name_pattern(n) for n in dict.fromkeys(names + sorted(matched, key=len, reverse=True)) if n]
+
+_MD_LINK = re.compile(r"\[([^\]]+)\]\((?:[^()]|\([^)]*\))*\)")
+
+def _plain(text):
+    """Markdown answer text -> plain text for a snippet."""
+    text = _MD_LINK.sub(r"\1", text)
+    text = re.sub(r"[*_`#>]+", "", text)
+    text = re.sub(r"^\s*(?:[-•]|\d+[.)])\s*", "", text)
+    return " ".join(text.split())
+
+_ITEM = re.compile(r"^(?:[-*•+]|\d+[.)])\s+")
+
+def _indent(line):
+    return len(line) - len(line.lstrip())
+
+def _answer_units(answer):
+    """The answer cut into units: list items (with their indented sub-items when
+    the item is just a label like "**Zaka AI:**"), headings with the paragraph
+    under them, and sentences of plain paragraphs."""
+    lines = [l.rstrip() for l in answer.splitlines() if l.strip() and l.strip() != "---"]
+    units = []
+    for i, line in enumerate(lines):
+        s = line.strip()
+        nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+        if _ITEM.match(s):
+            unit = _plain(s)
+            if unit.endswith(":") or len(unit) < 60:
+                # A label item: its description is in the more-indented lines below.
+                children = []
+                for later in lines[i + 1:]:
+                    if _indent(later) <= _indent(line):
+                        break
+                    children.append(_plain(later))
+                if children:
+                    unit = unit.rstrip(":") + ": " + " ".join(children)
+            units.append(unit)
+        elif s.startswith("#") or (len(_plain(s)) < 60 and not s.endswith(".")):
+            # A short heading ("### ZAKA") is described by the paragraph under it,
+            # but never by the next list item or heading (that's a different entry).
+            if nxt and not _ITEM.match(nxt) and not nxt.startswith("#"):
+                units.append(_plain(s) + ": " + _plain(nxt))
+            else:
+                units.append(_plain(s))
+        else:
+            units.extend(_plain(x) for x in re.split(r"(?<=[.!?])\s+(?=[A-Z\"(])", s))
+    return [u for u in units if u]
+
+def collect_story_snippets(data, limit=STORY_MAX_SNIPPETS):
+    """Sentences or list items describing our brand, from every answer that
+    named it, spread across platforms. Returns (snippets, answers_named)."""
+    patterns = _story_name_patterns(data)
+    named = [r for r in data.get("records", [])
+             if r.get("error") is None and r.get("position") and r.get("answer")]
+    per_platform = {}
+    for r in named:
+        found, seen = [], set()
+        for u in _answer_units(r["answer"]):
+            if any(p.search(u) for p in patterns) and u.lower() not in seen:
+                seen.add(u.lower())
+                if len(u) > STORY_SNIPPET_CHARS:
+                    u = u[:STORY_SNIPPET_CHARS].rsplit(" ", 1)[0] + "…"
+                found.append({"platform": r["platform"], "question": r["question"],
+                              "run": r.get("run", 1), "matched_as": r.get("matched_as"), "text": u})
+        if found:
+            per_platform.setdefault(r["platform"], []).append(found)
+
+    # Each platform's snippets in order: first snippet of every answer, then the
+    # second of every answer, ... so one long answer can't fill the list.
+    queues = {p: [a[i] for i in range(max(map(len, answers))) for a in answers if i < len(a)]
+              for p, answers in per_platform.items()}
+    # Platforms take turns, one snippet each, skipping repeats.
+    picked, texts = [], set()
+    while len(picked) < limit and any(queues.values()):
+        for q in queues.values():
+            while q and len(picked) < limit:
+                s = q.pop(0)
+                if s["text"].lower() not in texts:
+                    texts.add(s["text"].lower())
+                    picked.append(s)
+                    break
+    for i, s in enumerate(picked, start=1):
+        s["n"] = i
+    return picked, len(named)
+
+def read_story_pages(data):
+    """The website text again, from the pages listed in the profile (visible text
+    only, about SITE_MAX_CHARS in total). Returns (text, page_urls); never saved."""
+    pages = list((data.get("profile") or {}).get("pages_read") or [])[:1 + SITE_MAX_PAGES]
+    if not pages:
+        text, pages = fetch_site_text(data["website"])
+        # fetch_site_text labels pages "[url]"; relabel them [P1], [P2], ...
+        for i, u in enumerate(pages, start=1):
+            text = text.replace(f"[{u}]", f"[P{i}] {u}", 1)
+        return text[:SITE_MAX_CHARS], pages
+    chunks, read = [], []
+    for u in pages:
+        try:
+            final_url, page_text, _ = _fetch_page(u)
+            read.append(final_url)
+            chunks.append(f"[P{len(read)}] {final_url}\n{page_text}")
+        except Exception as e:
+            log.info(f"  (skipped {u}: {type(e).__name__})")
+    text = "\n\n".join(chunks)[:SITE_MAX_CHARS]
+    if len(text.strip()) < 200:
+        raise RuntimeError("the website pages couldn't be read again")
+    return text, read
+
+def analyze_story(data):
+    """Compare how the website and the AIs describe the company. One call to
+    STORY_MODEL (no web search). The page text is used but never saved."""
+    snippets, n_named = collect_story_snippets(data)
+    base = {"model": STORY_MODEL, "answers_named": n_named, "snippets": snippets,
+            "created": datetime.now().isoformat(timespec="seconds")}
+    if n_named < STORY_MIN_NAMED or not snippets:
+        return {**base, "status": "not_enough"}
+
+    site_text, pages = read_story_pages(data)
+    numbered = "\n".join(f"[S{s['n']}] ({s['platform']}) {s['text']}" for s in snippets)
+    r = with_rate_limit_retry(lambda: openai_client.responses.create(
+        model=STORY_MODEL,
+        instructions=STORY_PROMPT,
+        input=f"Company: {data.get('brand')}\n\nWEBSITE TEXT\n{site_text}\n\nAI SNIPPETS\n{numbered}"
+              "\n\nReply with the json object described above.",
+        text={"format": {"type": "json_object"}},
+    ), "Story")
+    out = _json_from_text(r.output_text)
+
+    by_n = {s["n"]: s for s in snippets}
+    dropped = 0
+
+    def snippet_items(key, extra=()):
+        nonlocal dropped
+        items = []
+        for it in out.get(key) or []:
+            if not isinstance(it, dict) or not isinstance(it.get("text"), str) or not it["text"].strip():
+                dropped += 1
+                continue
+            raw = it.get("snippets", it.get("snippet"))
+            nums = [n for n in (_ref_number(x, "S") for x in (raw if isinstance(raw, list) else [raw]))
+                    if n in by_n]
+            if not nums:
+                dropped += 1  # no valid snippet number: dropped
+                continue
+            item = {"text": " ".join(it["text"].split()),
+                    "evidence": [{"n": n, "platform": by_n[n]["platform"],
+                                  "question": by_n[n]["question"], "quote": by_n[n]["text"]}
+                                 for n in dict.fromkeys(nums)]}
+            for k in extra:
+                if k == "page" and _page_ok(it.get("page"), pages):
+                    item["page"] = pages[_ref_number(it["page"], "P") - 1]
+                elif k != "page" and isinstance(it.get(k), str) and it[k].strip():
+                    item[k] = " ".join(it[k].split())
+            items.append(item)
+        return items
+
+    leaves_out = []
+    for it in out.get("leaves_out") or []:
+        if isinstance(it, dict) and isinstance(it.get("text"), str) and it["text"].strip() \
+                and _page_ok(it.get("page"), pages):
+            leaves_out.append({"text": " ".join(it["text"].split()),
+                               "page": pages[_ref_number(it["page"], "P") - 1]})
+        else:
+            dropped += 1  # no valid page number: dropped
+
+    rating = out.get("rating") if out.get("rating") in ("full", "part", "little") else None
+    return {**base, "status": "ok",
+            "website_says": " ".join(str(out.get("website_says") or "").split()) or None,
+            "ai_says": " ".join(str(out.get("ai_says") or "").split()) or None,
+            "rating": rating,
+            "gets_right": snippet_items("gets_right"),
+            "leaves_out": leaves_out,
+            "gets_wrong": snippet_items("gets_wrong", extra=("site_says", "page")),
+            "not_on_site": snippet_items("not_on_site"),
+            "pages": pages,
+            "dropped_items": dropped}
+
+def _ref_number(x, prefix):
+    """3, "3", "S3" or "[S3]" -> 3; anything else -> None."""
+    m = re.fullmatch(rf"\[?{prefix}?(\d+)\]?", str(x).strip(), re.I) if x is not None else None
+    return int(m.group(1)) if m else None
+
+def _page_ok(page, pages):
+    n = _ref_number(page, "P")
+    return n is not None and 1 <= n <= len(pages)
+
+def restory_file(path):
+    """Run only the story analysis for a saved check and save it back."""
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    try:
+        data["story"] = analyze_story(data)
+    except Exception as e:
+        data["story"] = {"error": scrub_secrets(f"{type(e).__name__}: {e}")}
+    save_results(data, path)
+    return data["story"]
+
 def recrawl_file(path):
     """Run only the site check for a saved check and save it back."""
     with open(path, encoding="utf-8") as f:
@@ -1244,9 +1482,44 @@ def group_company_names(strings, counts=None):
         return _group_by_lowercase(strings), {
             "method": "lowercase", "error": scrub_secrets(f"{type(e).__name__}: {e}")}
 
-def analyze_competitors(data):
+def reuse_grouping(saved, strings):
+    """The grouping saved in an earlier analysis, applied to these strings, with
+    no model call. Strings it doesn't cover are grouped by one small call
+    (joining an existing group when the model gives it the same name), or kept
+    as their own groups if that call fails. Returns (groups, info)."""
+    old = {}
+    for name, variants in saved["groups"].items():
+        for v in variants:
+            old.setdefault(v, name)
+    present = set(strings)
+    groups = {}
+    for s in strings:
+        if s in old:
+            groups.setdefault(old[s], []).append(s)
+    new = [s for s in strings if s not in old]
+    info = {"method": "reused",
+            "original_method": saved.get("original_method") or saved.get("method"),
+            "model": saved.get("model"),
+            "created_at": saved.get("created_at"),  # when the reused grouping was made
+            "added": new}
+    if new:
+        new_groups, new_info = group_company_names(new)
+        info["added_by"] = new_info["method"]
+        by_lower = {n.lower(): n for n in groups}
+        for name, vs in new_groups.items():
+            groups.setdefault(by_lower.get(name.lower(), name), []).extend(vs)
+    # Keep the saved names only for strings still present.
+    groups = {n: [v for v in vs if v in present] for n, vs in groups.items()}
+    return {n: vs for n, vs in groups.items() if vs}, info
+
+def analyze_competitors(data, exclude=None, regroup=False):
     """Who else the AI platforms recommend, from the saved records only.
+    exclude: company names to leave out (default EXCLUDED_COMPETITORS).
+    regroup: ask the model for a fresh name grouping even if the data already
+    has one (otherwise a saved grouping is reused without any model call).
     Returns the "analysis" block for the check's JSON."""
+    if exclude is None:
+        exclude = EXCLUDED_COMPETITORS
     match_names = _match_names_of(data)
     ok = [r for r in data.get("records", []) if r.get("error") is None]
     platforms = list(dict.fromkeys(
@@ -1258,7 +1531,13 @@ def analyze_competitors(data):
     # 1. Other-company strings per answer, and how often each string appears.
     others_by_record = [other_brands_of(r, match_names) for r in ok]
     string_counts = Counter(s for others in others_by_record for s in dict.fromkeys(others))
-    groups, grouping_info = group_company_names(sorted(string_counts, key=lambda s: -string_counts[s]))
+    strings = sorted(string_counts, key=lambda s: -string_counts[s])
+    saved = ((data.get("analysis") or {}).get("grouping") or {})
+    if saved.get("groups") and not regroup:
+        groups, grouping_info = reuse_grouping(saved, strings)
+    else:
+        groups, grouping_info = group_company_names(strings)
+        grouping_info["created_at"] = datetime.now().isoformat(timespec="seconds")
     canonical = {v: name for name, vs in groups.items() for v in vs}
 
     def blank():
@@ -1307,6 +1586,16 @@ def analyze_competitors(data):
                                       if best_q and st["per_question"][best_q]["named"] else None)}
         return out
 
+    # Companies left out on request: matched against each group's name and
+    # every variant merged into it, ignoring case and spacing.
+    wanted = {" ".join(str(n).lower().split()) for n in (exclude or []) if str(n).strip()}
+    excluded = sorted(c for c in companies
+                      if {" ".join(v.lower().split()) for v in [c] + groups.get(c, [])} & wanted)
+    for c in excluded:
+        del companies[c]
+    matched_wanted = {" ".join(v.lower().split()) for c in excluded for v in [c] + groups.get(c, [])}
+    not_found = sorted(n for n in (exclude or []) if " ".join(str(n).lower().split()) not in matched_wanted)
+
     ranked = sorted(companies.items(),
                     key=lambda kv: (-kv[1]["named"], kv[1]["best_position"] or 999, kv[0].lower()))
     company_list = [finish(n, st) for n, st in ranked]
@@ -1346,18 +1635,23 @@ def analyze_competitors(data):
         "companies": company_list,          # every other company, most named first
         "top_competitor": top,
         "we_beat_everyone": bool(us["named"] and all(us["named"] > c["named"] for c in company_list)),
+        "runs_per_question": (data.get("summary") or {}).get("runs_per_question")
+                             or max((r.get("run", 1) for r in data.get("records", [])), default=1),
+        "excluded": excluded,               # companies left out of the comparison
+        "exclude_not_found": not_found,     # requested names that matched no company
         "grouping": {**grouping_info,
                      "groups": groups,      # group name -> the strings merged into it
                      "merged": {n: vs for n, vs in groups.items() if len(vs) > 1}},
         "created": datetime.now().isoformat(timespec="seconds"),
     }
 
-def reanalyze_file(path):
+def reanalyze_file(path, exclude=None, regroup=False):
     """Rebuild the analysis of a saved check without asking any platform,
-    and save it back into the same file. Returns the analysis."""
+    and save it back into the same file. Reuses the saved name grouping
+    unless regroup is True. Returns the analysis."""
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
-    data["analysis"] = analyze_competitors(data)
+    data["analysis"] = analyze_competitors(data, exclude, regroup)
     save_results(data, path)
     return data["analysis"]
 
@@ -1378,7 +1672,7 @@ def save_results(results, path=None):
 def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platforms=None,
               workers=WORKERS, on_progress=None, *, openai_model=None,
               profile_only=False, prepared=None, check_id=None, deadline=DEADLINE,
-              on_questions=None, on_answer=None):
+              on_questions=None, on_answer=None, exclude=None):
     """Run a whole check and return the results dictionary (also saved to
     results/<id>.json, whose path is in results["file"]).
 
@@ -1398,6 +1692,7 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
     deadline:     seconds to wait for one answer; later ones are recorded as timed out.
     on_questions: called once before asking, as on_questions(questions, platform_labels, runs).
     on_answer:    called with each finished record (same lock as on_progress, called first).
+    exclude:      companies to leave out of the competitor analysis (default EXCLUDED_COMPETITORS).
     """
     started = time.time()
     check_id = check_id or new_check_id(website or "")
@@ -1489,10 +1784,17 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
 
     _notify(on_progress, STAGE_ANALYZING, len(tasks), len(tasks))
     try:
-        results["analysis"] = analyze_competitors(results)
+        results["analysis"] = analyze_competitors(results, exclude)
     except Exception as e:  # the check itself is still good without it
         results["analysis"] = {"error": scrub_secrets(f"{type(e).__name__}: {e}")}
         log.warning(f"*** Competitor analysis failed: {results['analysis']['error']}")
+
+    _notify(on_progress, STAGE_STORY, len(tasks), len(tasks))
+    try:
+        results["story"] = analyze_story(results)
+    except Exception as e:  # the check itself is still good without it
+        results["story"] = {"error": scrub_secrets(f"{type(e).__name__}: {e}")}
+        log.warning(f"*** Story comparison failed: {results['story']['error']}")
     results["seconds"] = round(time.time() - started, 1)
     _notify(on_progress, STAGE_SAVING, len(tasks), len(tasks))
     results["file"] = save_results(results)
@@ -1515,6 +1817,15 @@ def parse_args():
     ap.add_argument("--reanalyze", metavar="FILE",
                     help="rebuild the competitor analysis of a saved check, e.g. "
                          "results/<id>.json, without asking any platform, and save it into that file")
+    ap.add_argument("--regroup", action="store_true",
+                    help="with --reanalyze: ask the model for a fresh competitor name grouping "
+                         "instead of reusing the one saved in the check")
+    ap.add_argument("--exclude", metavar="NAME", action="append", default=[],
+                    help="leave a company out of the competitor analysis; repeat for several "
+                         "(adds to EXCLUDED_COMPETITORS; works with --reanalyze too)")
+    ap.add_argument("--restory", metavar="FILE",
+                    help="run only the \"Your story\" comparison for a saved check, "
+                         f"e.g. results/<id>.json, and save it into that file (one {STORY_MODEL} call)")
     ap.add_argument("--recrawl", metavar="FILE",
                     help="run only the \"Can AI read your site?\" check for a saved check, "
                          "e.g. results/<id>.json, and save it into that file (no AI calls)")
@@ -1546,8 +1857,13 @@ def print_analysis(a, top_n=10):
         return
     g = a["grouping"]
     print(f"\n=== WHO AI RECOMMENDS (top {top_n}, out of {a['answers']} answers) ===")
-    print(f"Names grouped by: {g['method']}" + (f" ({g['model']})" if g.get("model") else "")
-          + (f" - fell back because: {g['error']}" if g.get("error") else ""))
+    if g["method"] == "reused":
+        print(f"Names grouped by: the saved grouping from {g.get('created_at') or 'an earlier analysis'}"
+              f" (no model call)" + (f"; {len(g['added'])} new name(s) added by {g.get('added_by')}"
+                                     if g.get("added") else ""))
+    else:
+        print(f"Names grouped by: {g['method']}" + (f" ({g['model']})" if g.get("model") else "")
+              + (f" - fell back because: {g['error']}" if g.get("error") else ""))
     ranking = sorted(a["companies"] + [a["us"]],
                      key=lambda c: (-c["named"], c["best_position"] or 999, not c["is_us"]))
     shown = ranking[:top_n]
@@ -1559,6 +1875,10 @@ def print_analysis(a, top_n=10):
               f"{c['answers']} answers" + (f", best #{c['best_position']}" if c["best_position"] else ""))
         if len(c["variants"]) > 1:
             print(f"       merged: {' | '.join(c['variants'])}")
+    if a.get("excluded"):
+        print(f"Excluded from the comparison: {', '.join(a['excluded'])}")
+    if a.get("exclude_not_found"):
+        print(f"(No company matched: {', '.join(a['exclude_not_found'])})")
     t = a["top_competitor"]
     print("\n=== VS TOP COMPETITOR ===")
     if not t:
@@ -1587,8 +1907,44 @@ def print_crawl(c):
         print(f"  [{marks[x['status']]}] {x['title']}: {x['meaning']}")
         print(f"            evidence: {x['evidence']}")
 
+def print_story(st):
+    if st.get("error"):
+        print(f"Story comparison failed: {st['error']}")
+        return
+    print(f"\n=== YOUR STORY ({st['answers_named']} answers named you, "
+          f"{len(st['snippets'])} snippets, {st['model']}) ===")
+    if st["status"] == "not_enough":
+        print("AI named you in too few answers to compare your story.")
+        return
+    print(f"Your website says: {st['website_says']}")
+    print(f"AI says:           {st['ai_says']}")
+    print(f"Rating:            {st['rating']} of the story told")
+    for key, title in (("gets_right", "GETS RIGHT"), ("leaves_out", "LEAVES OUT"),
+                       ("gets_wrong", "GETS WRONG"), ("not_on_site", "AI SAYS, NOT STATED ON YOUR SITE")):
+        items = st[key]
+        print(f"\n{title} ({len(items)})")
+        for it in items:
+            print(f"  - {it['text']}")
+            if it.get("site_says"):
+                print(f"      site says: {it['site_says']}" + (f" ({it['page']})" if it.get("page") else ""))
+            if key == "leaves_out":
+                print(f"      page: {it['page']}")
+            for ev in it.get("evidence", []):
+                print(f"      [S{ev['n']}] {ev['platform']} | {ev['question'][:60]}")
+                print(f"           \"{ev['quote'][:200]}\"")
+    if st.get("dropped_items"):
+        print(f"\n({st['dropped_items']} item(s) dropped for having no valid snippet or page number)")
+
 def main():
     args = parse_args()
+    if args.restory:
+        path = args.restory
+        if not os.path.isfile(path):
+            raise SystemExit(f"No such file: {path}")
+        print(f"Comparing how the website and the AIs describe the company, for {path}...")
+        print_story(restory_file(path))
+        print(f"\nSaved the story into {path}")
+        return
     if args.recrawl:
         path = args.recrawl
         if not os.path.isfile(path):
@@ -1602,7 +1958,7 @@ def main():
         if not os.path.isfile(path):
             raise SystemExit(f"No such file: {path}")
         print(f"Rebuilding the competitor analysis for {path} (no platform is asked)...")
-        print_analysis(reanalyze_file(path))
+        print_analysis(reanalyze_file(path, EXCLUDED_COMPETITORS + args.exclude, args.regroup))
         print(f"\nSaved the analysis into {path}")
         return
     runs = args.runs or RUNS_PER_QUESTION
@@ -1643,6 +1999,8 @@ def main():
                   + ("done)" if done else "started)"))
         elif stage == STAGE_ANALYZING:
             print("\nComparing competitors...")
+        elif stage == STAGE_STORY:
+            print("Comparing your story...")
         elif stage == STAGE_SAVING:
             print("Saving...")
 
@@ -1710,7 +2068,8 @@ def main():
 
     results = run_check(website, brand, location, runs=runs, platforms=platforms,
                         workers=workers, on_progress=show_progress,
-                        openai_model=args.openai_model, prepared=prep, deadline=deadline)
+                        openai_model=args.openai_model, prepared=prep, deadline=deadline,
+                        exclude=EXCLUDED_COMPETITORS + args.exclude)
     records, summary = results["records"], results["summary"]
 
     # Results grouped by question and platform (records are in that order).
@@ -1767,6 +2126,7 @@ def main():
 
     print_analysis(results.get("analysis") or {"error": "missing"}, top_n=5)
     print_crawl(results.get("crawl") or {"error": "missing"})
+    print_story(results.get("story") or {"error": "missing"})
 
     # The latest check is also written to results.json, as before.
     latest = save_results(results, os.path.join(HERE, "results.json"))
