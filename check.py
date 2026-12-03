@@ -224,8 +224,8 @@ def extract_brands(answer):
     return json.loads(r.choices[0].message.content)["brands"]
 
 def _name_pattern(name):
-    """Whole-word, case-insensitive: "zaka" matches "Zaka", "ZAKA AI" and
-    "Zaka AI Inc." but not "Zakat". Spaces in the name match any spacing."""
+    """Whole-word, case-insensitive: "acme" matches "Acme", "ACME AI" and
+    "Acme AI Inc." but not "Acmes". Spaces in the name match any spacing."""
     words = r"\s+".join(re.escape(w) for w in name.split())
     return re.compile(rf"(?<!\w){words}(?!\w)", re.I)
 
@@ -246,16 +246,16 @@ def position_of(names, brands):
     return find_brand(names, brands)[0]
 
 # Words and signs that join two companies in one brand string:
-# "Beirut AI / ZAKA", "Zaka & Beirut AI", "Beirut AI + ZAKA", "ZAKA x Beirut AI",
-# "Beirut AI and ZAKA", "Beirut AI (in partnership with ZAKA)".
+# "Other Co / ACME", "Acme & Other Co", "Other Co + ACME", "ACME x Other Co",
+# "Other Co and ACME", "Other Co (in partnership with ACME)".
 _JOINT_SPLIT = re.compile(
     r"\s*(?:[/&+|,;×]|\s(?:and|x|with|in\s+partnership\s+with|partnered\s+with|"
     r"together\s+with|in\s+collaboration\s+with|powered\s+by|by)\s)\s*", re.I)
 
 def joint_partners(names, brand):
     """The other companies named in a brand string that names ours together
-    with another one, e.g. "Beirut AI + ZAKA" -> ["Beirut AI"]. [] when the
-    string is only ours ("ZAKA AI", "Zaka-AI", "ZAKA (Beirut)") or not ours."""
+    with another one, e.g. "Other Co + ACME" -> ["Other Co"]. [] when the
+    string is only ours ("ACME AI", "Acme-AI", "ACME (Paris)") or not ours."""
     if isinstance(names, str):
         names = [names]
     patterns = [_name_pattern(n) for n in names if n and n.strip()]
@@ -362,12 +362,12 @@ def fetch_site_text(website):
     return combined, read
 
 def normalize_website(raw):
-    """"zaka.ai", "www.zaka.ai" or "https://www.zaka.ai/about" -> "www.zaka.ai" / "zaka.ai"."""
+    """"example.com", "www.example.com" or "https://www.example.com/about" -> "www.example.com" / "example.com"."""
     host = raw.strip().split("://", 1)[-1].split("/", 1)[0].split("?", 1)[0]
     return host.split("@")[-1].split(":", 1)[0].lower().strip(".")
 
 def domain_stem(website):
-    """The domain name without www. and the extension: "www.zaka.ai" -> "zaka"."""
+    """The domain name without www. and the extension: "www.example.com" -> "example"."""
     return website.removeprefix("www.").split(".")[0]
 
 IDENTITY_PROMPT = """Search the web for the company whose website is {website}.
@@ -589,9 +589,17 @@ def detect_company(website, on_progress=None):
         warnings.append(f"Detection failed: {type(e).__name__}: {e}")
     return {"site": site, "detected": detected, "warnings": [scrub_secrets(w) for w in warnings]}
 
-def prepare_check(website, name=None, location=None, company=None, on_progress=None):
+class QuestionsUnavailable(Exception):
+    """The website couldn't be read well enough to write questions."""
+
+MIN_SITE_CHARS = 300  # less visible text than this: the site probably needs JavaScript
+
+def prepare_check(website, name=None, location=None, company=None, on_progress=None,
+                  allow_fallback=True):
     """Everything before the platforms are asked: the website, the company's
     name and location, and the questions.
+    allow_fallback: when questions can't be generated, use questions.txt (True, for the
+    command line) or raise QuestionsUnavailable (False, for the web app).
     name / location: None = detect it; "" (location only) = leave it empty.
     Detection runs only if name or location is None. company: a detect_company()
     result to reuse instead of reading and detecting again."""
@@ -649,6 +657,9 @@ def prepare_check(website, name=None, location=None, company=None, on_progress=N
         warnings.append("GENERATE_QUESTIONS is False: using questions.txt.")
     elif not site:
         warnings.append("The website couldn't be read: using questions.txt.")
+    elif len((site[0] or "").strip()) < MIN_SITE_CHARS:
+        warnings.append(f"Only {len((site[0] or '').strip())} characters of text were found on the "
+                        "website (it may load its content with JavaScript): using questions.txt.")
     else:
         _notify(on_progress, STAGE_QUESTIONS)
         try:
@@ -656,6 +667,8 @@ def prepare_check(website, name=None, location=None, company=None, on_progress=N
             questions_source = "generated"
         except Exception as e:
             warnings.append(f"Couldn't generate questions: {e}. Using questions.txt.")
+    if not generated and not allow_fallback:
+        raise QuestionsUnavailable(scrub_secrets(warnings[-1] if warnings else "no questions"))
     profile = {**(generated or {"pages_read": site[1] if site else []}), **profile}
 
     if generated:
@@ -742,7 +755,7 @@ def _answer_one(question, name, ask, run, match_names, deadline=DEADLINE):
         record["brands"] = with_rate_limit_retry(
             lambda: extract_brands(record["answer"]), "Brand extraction")
         record["position"], record["matched_as"] = find_brand(match_names, record["brands"])
-        # A string naming us together with another company ("Beirut AI + ZAKA")
+        # A string naming us together with another company ("Other Co + ACME")
         # counts for us (above) and never as a mention of the other company.
         record["joint_entries"] = [
             {"brand": b, "position": i, "with": partners}
@@ -1174,6 +1187,16 @@ STORY_MODEL = "gpt-6-luna"     # one call per check, no web search
 STORY_MAX_SNIPPETS = 15
 STORY_MIN_NAMED = 3            # fewer answers naming us than this: not enough to compare
 STORY_SNIPPET_CHARS = 500
+STORY_MAX_PAGES = 8            # internal pages read for the story, besides the homepage
+STORY_MAX_CHARS = 60000        # website text sent to the model, shared between the pages
+# gpt-6-luna standard price per 1M tokens (OpenAI pricing page), for the cost note.
+STORY_PRICE_INPUT = 0.10
+STORY_PRICE_OUTPUT = 0.50
+# Pages worth reading for the story, in order of preference.
+STORY_PAGE_HINTS = ("about", "program", "course", "bootcamp", "corporate", "partner",
+                    "training", "academy", "service", "solution", "career", "track")
+# Path parts never read for the story (besides SITE_SKIP_SEGMENTS: blog, news, ...).
+STORY_SKIP_WORDS = r"^(privacy|terms|cookie|legal|login|signin|sign-in|register|signup|cart|checkout|account|wp-|feed|tag|author)"
 
 STORY_PROMPT = """You compare how a company describes itself on its website with how AI
 assistants describe it. You get the website text (pages labelled [P1], [P2], ...) and
@@ -1185,17 +1208,31 @@ Reply with JSON only, in this shape:
   "ai_says": "one sentence summarising how the AI snippets describe it",
   "gets_right":  [{"text": "...", "snippets": [1, 4]}],
   "leaves_out":  [{"text": "...", "page": 1}],
-  "gets_wrong":  [{"text": "...", "snippets": [2], "site_says": "what the site states instead", "page": 1}],
-  "not_on_site": [{"text": "...", "snippets": [3]}],
+  "differs_from_site": [{"text": "...", "snippets": [2], "topic": "price",
+                         "ai_says": "the AI's words", "site_quote": "exact words copied from the page",
+                         "page": 1}],
+  "not_found_on_pages": [{"text": "...", "snippets": [3], "keywords": ["...", "..."]}],
   "rating": "full" | "part" | "little"
 }
 Rules:
-- gets_right: facts stated by BOTH the website and at least one snippet.
+- gets_right: facts stated by BOTH the website and at least one snippet. A broad match counts:
+  if the AIs mention an offering without its details and the site describes it in more
+  detail, that offering is a gets_right item.
 - leaves_out: important things the website says that NO snippet mentions; give the page number.
-- gets_wrong: ONLY where a snippet clearly CONTRADICTS the website (e.g. a different city,
-  founding year, or offering the site says it doesn't have). Say what the site states instead.
-- not_on_site: things snippets say that the website doesn't state either way. These are
-  NOT wrong; never put them in gets_wrong.
+- An item may never appear in both gets_right and leaves_out. If the AIs mention a topic at
+  all, it is not "left out"; at most, list a specific detail they miss as its own leaves_out item.
+- differs_from_site: ONLY when a snippet and the website speak about the SAME specific thing
+  (a price, a date, a number, a duration, a location, a name) and give different values.
+  "topic" names that thing in one or two words. "ai_says" quotes the snippet's words about it.
+  "site_quote" must be copied word for word from the website text (at most 30 words), and
+  "page" is its page number. If the site doesn't mention the same thing, it is not a
+  difference: put it in not_found_on_pages instead.
+- not_found_on_pages: things snippets say that the website pages you were given don't state
+  either way. These are NOT wrong. You only see some of the site's pages. For each one, give
+  2 to 4 "keywords": SHORT words of one to three words each that a web page would contain if
+  it talked about this. Choose names, numbers and places (a partner's name, a price, a
+  duration, a city, a product name), not common words such as "online", "course",
+  "certificate", "training" or "programming". Never a whole phrase or sentence.
 - Every item must cite the snippet numbers (or the page number for leaves_out) that show it.
 - rating: how much of the website's story the AIs tell: "full", "part" or "little".
 - Short plain items, at most 8 per list. Don't invent facts that are in neither source."""
@@ -1203,7 +1240,7 @@ Rules:
 def _story_name_patterns(data):
     names = list(_match_names_of(data))
     matched = {r.get("matched_as") for r in data.get("records", []) if r.get("matched_as")}
-    # The matched strings themselves ("ZAKA AI") are searched for too.
+    # The matched strings themselves (e.g. "ACME AI") are searched for too.
     return [_name_pattern(n) for n in dict.fromkeys(names + sorted(matched, key=len, reverse=True)) if n]
 
 _MD_LINK = re.compile(r"\[([^\]]+)\]\((?:[^()]|\([^)]*\))*\)")
@@ -1222,7 +1259,7 @@ def _indent(line):
 
 def _answer_units(answer):
     """The answer cut into units: list items (with their indented sub-items when
-    the item is just a label like "**Zaka AI:**"), headings with the paragraph
+    the item is just a label like "**Acme AI:**"), headings with the paragraph
     under them, and sentences of plain paragraphs."""
     lines = [l.rstrip() for l in answer.splitlines() if l.strip() and l.strip() != "---"]
     units = []
@@ -1242,7 +1279,7 @@ def _answer_units(answer):
                     unit = unit.rstrip(":") + ": " + " ".join(children)
             units.append(unit)
         elif s.startswith("#") or (len(_plain(s)) < 60 and not s.endswith(".")):
-            # A short heading ("### ZAKA") is described by the paragraph under it,
+            # A short heading ("### Acme") is described by the paragraph under it,
             # but never by the next list item or heading (that's a different entry).
             if nxt and not _ITEM.match(nxt) and not nxt.startswith("#"):
                 units.append(_plain(s) + ": " + _plain(nxt))
@@ -1290,27 +1327,63 @@ def collect_story_snippets(data, limit=STORY_MAX_SNIPPETS):
     return picked, len(named)
 
 def read_story_pages(data):
-    """The website text again, from the pages listed in the profile (visible text
-    only, about SITE_MAX_CHARS in total). Returns (text, page_urls); never saved."""
-    pages = list((data.get("profile") or {}).get("pages_read") or [])[:1 + SITE_MAX_PAGES]
-    if not pages:
-        text, pages = fetch_site_text(data["website"])
-        # fetch_site_text labels pages "[url]"; relabel them [P1], [P2], ...
-        for i, u in enumerate(pages, start=1):
-            text = text.replace(f"[{u}]", f"[P{i}] {u}", 1)
-        return text[:SITE_MAX_CHARS], pages
-    chunks, read = [], []
+    """The website text for the story: the homepage plus up to STORY_MAX_PAGES
+    internal pages of the same site, preferring about / programs / courses /
+    bootcamp / corporate / partners pages and skipping blog and news pages.
+    Visible text only, about STORY_MAX_CHARS in total, shared fairly between the
+    pages. Returns (text_for_model, page_urls, full_texts) where full_texts maps
+    each page to its whole text before cutting; no text is ever saved."""
+    website = normalize_website(data["website"])
+    home_url, home_text, links = None, "", []
+    for scheme in ("https://", "http://"):
+        try:
+            home_url, home_text, links = _fetch_page(scheme + website + "/")
+            break
+        except Exception as e:
+            last = e
+    if home_url is None:
+        raise RuntimeError(f"couldn't read {website}: {type(last).__name__}")
+
+    # Candidate pages: links on the homepage plus the pages the profile read.
+    host = urlparse(home_url).netloc.lower().removeprefix("www.")
+    hrefs = list(links) + list((data.get("profile") or {}).get("pages_read") or [])
+    ranked, seen = [], {home_url.rstrip("/")}
+    for href in hrefs:
+        url = urljoin(home_url, href).split("#")[0].split("?")[0].rstrip("/")
+        p = urlparse(url)
+        if (p.scheme not in ("http", "https") or p.netloc.lower().removeprefix("www.") != host
+                or url in seen or re.search(r"\.(pdf|jpe?g|png|gif|svg|zip|docx?|xml)$", p.path, re.I)):
+            continue
+        seen.add(url)
+        segments = [s for s in p.path.lower().split("/") if s]
+        if any(s in SITE_SKIP_SEGMENTS for s in segments) or \
+                any(re.search(STORY_SKIP_WORDS, s) for s in segments):
+            continue  # blog, news, legal, account pages...
+        rank = next((i for i, h in enumerate(STORY_PAGE_HINTS) if h in p.path.lower()), None)
+        if rank is not None:
+            ranked.append(((rank, len(segments)), url))
+    pages = [u for _, u in sorted(ranked, key=lambda c: c[0])][:STORY_MAX_PAGES]
+
+    texts = [(home_url, home_text)]
     for u in pages:
         try:
-            final_url, page_text, _ = _fetch_page(u)
-            read.append(final_url)
-            chunks.append(f"[P{len(read)}] {final_url}\n{page_text}")
+            final_url, page_text, _ = _fetch_page(u)  # SITE_TIMEOUT (15 s) each
+            if final_url.rstrip("/") not in {t[0].rstrip("/") for t in texts}:
+                texts.append((final_url, page_text))
         except Exception as e:
             log.info(f"  (skipped {u}: {type(e).__name__})")
-    text = "\n\n".join(chunks)[:SITE_MAX_CHARS]
+
+    # Share the character budget: short pages give their unused share to the others.
+    budget, left, shares = STORY_MAX_CHARS, len(texts), {}
+    for url, t in sorted(texts, key=lambda x: len(x[1])):
+        shares[url] = min(len(t), budget // left)
+        budget -= shares[url]
+        left -= 1
+    chunks = [f"[P{i}] {url}\n{t[:shares[url]]}" for i, (url, t) in enumerate(texts, start=1)]
+    text = "\n\n".join(chunks)
     if len(text.strip()) < 200:
-        raise RuntimeError("the website pages couldn't be read again")
-    return text, read
+        raise RuntimeError("the website pages couldn't be read")
+    return text, [u for u, _ in texts], dict(texts)
 
 def analyze_story(data):
     """Compare how the website and the AIs describe the company. One call to
@@ -1321,16 +1394,27 @@ def analyze_story(data):
     if n_named < STORY_MIN_NAMED or not snippets:
         return {**base, "status": "not_enough"}
 
-    site_text, pages = read_story_pages(data)
+    site_text, pages, full_texts = read_story_pages(data)
     numbered = "\n".join(f"[S{s['n']}] ({s['platform']}) {s['text']}" for s in snippets)
+    prompt_input = (f"Company: {data.get('brand')}\n\nWEBSITE TEXT\n{site_text}\n\nAI SNIPPETS\n{numbered}"
+                    "\n\nReply with the json object described above.")
     r = with_rate_limit_retry(lambda: openai_client.responses.create(
         model=STORY_MODEL,
         instructions=STORY_PROMPT,
-        input=f"Company: {data.get('brand')}\n\nWEBSITE TEXT\n{site_text}\n\nAI SNIPPETS\n{numbered}"
-              "\n\nReply with the json object described above.",
+        input=prompt_input,
         text={"format": {"type": "json_object"}},
     ), "Story")
     out = _json_from_text(r.output_text)
+    usage = getattr(r, "usage", None)
+    in_tok = getattr(usage, "input_tokens", None)
+    out_tok = getattr(usage, "output_tokens", None)
+    base["model_input"] = {
+        "website_chars": len(site_text),
+        "total_chars": len(STORY_PROMPT) + len(prompt_input),
+        "input_tokens": in_tok, "output_tokens": out_tok,
+        "estimated_cost_usd": (round((in_tok * STORY_PRICE_INPUT + out_tok * STORY_PRICE_OUTPUT) / 1e6, 5)
+                               if in_tok is not None and out_tok is not None else None),
+    }
 
     by_n = {s["n"]: s for s in snippets}
     dropped = 0
@@ -1355,7 +1439,13 @@ def analyze_story(data):
             for k in extra:
                 if k == "page" and _page_ok(it.get("page"), pages):
                     item["page"] = pages[_ref_number(it["page"], "P") - 1]
-                elif k != "page" and isinstance(it.get(k), str) and it[k].strip():
+                elif k == "keywords":
+                    # Short key words only: one to three words each, at most four.
+                    raw_k = it.get("keywords") if isinstance(it.get("keywords"), list) else []
+                    item["keywords"] = list(dict.fromkeys(
+                        " ".join(w.split()) for w in raw_k
+                        if isinstance(w, str) and 1 <= len(w.split()) <= 3))[:4]
+                elif k not in ("page", "keywords") and isinstance(it.get(k), str) and it[k].strip():
                     item[k] = " ".join(it[k].split())
             items.append(item)
         return items
@@ -1369,6 +1459,27 @@ def analyze_story(data):
         else:
             dropped += 1  # no valid page number: dropped
 
+    # Differences: the site's words must really be on the page. Check them
+    # against the full page text; record where they were found, if anywhere.
+    differs = []
+    for item in snippet_items("differs_from_site", extra=("topic", "ai_says", "site_quote", "page")):
+        quote = item.get("site_quote") or ""
+        order = ([item["page"]] if item.get("page") in full_texts else []) + \
+                [u for u in full_texts if u != item.get("page")]
+        found_on = next((u for u in order if quote and _contains(full_texts[u], quote)), None)
+        item["site_quote_verified"] = found_on is not None
+        if found_on:
+            item["page"] = found_on
+        differs.append(item)
+
+    # Claims not found by the model: search the FULL text of every page read
+    # for their short key words (no model call). They stay in this list either
+    # way; a match is shown with the page's own words around it, to check.
+    not_found = []
+    for item in snippet_items("not_found_on_pages", extra=("keywords",)):
+        item["keyword_check"] = find_keywords(item.get("keywords") or [], full_texts)
+        not_found.append(item)
+
     rating = out.get("rating") if out.get("rating") in ("full", "part", "little") else None
     return {**base, "status": "ok",
             "website_says": " ".join(str(out.get("website_says") or "").split()) or None,
@@ -1376,10 +1487,72 @@ def analyze_story(data):
             "rating": rating,
             "gets_right": snippet_items("gets_right"),
             "leaves_out": leaves_out,
-            "gets_wrong": snippet_items("gets_wrong", extra=("site_says", "page")),
-            "not_on_site": snippet_items("not_on_site"),
-            "pages": pages,
+            # same subject (price, date, number, place...) with a different value
+            "differs_from_site": differs,
+            # AI claims the model didn't find on the pages read (they may be on other pages)
+            "not_found_on_pages": not_found,
+            "pages": pages,                 # the pages read for this comparison
             "dropped_items": dropped}
+
+def _word_pattern(words):
+    """Whole words, case-insensitive, any spacing between them."""
+    return re.compile(r"(?<!\w)" + r"\s+".join(re.escape(w) for w in words.split()) + r"(?!\w)", re.I)
+
+def _contains(text, quote):
+    """True when the quote's words appear in the text in order (case and spacing ignored)."""
+    words = re.findall(r"\w+", quote)
+    if not words:
+        return False
+    return re.search(r"(?<!\w)" + r"\W+".join(re.escape(w) for w in words) + r"(?!\w)", text, re.I) is not None
+
+STORY_CONTEXT_WORDS = 20   # page words shown around a key-word match
+STORY_MAX_MENTIONS = 3     # matches shown per item
+STORY_NEAR_WORDS = 40      # two key words must be at most this many words apart
+
+def find_keywords(keywords, full_texts):
+    """Search every page's full text for the item's key words. A page counts as a
+    match only when at least TWO different key words appear within STORY_NEAR_WORDS
+    words of each other there; one common word alone is not a match. For each match,
+    keep the page's own words around the pair (about STORY_CONTEXT_WORDS, more if
+    the pair is further apart). Returns
+    {"keywords", "found": [key words in a match], "mentions": [{"keywords", "page", "context"}]}."""
+    mentions, found = [], []
+    if len(keywords) >= 2:
+        for url, text in full_texts.items():
+            tokens = text.split()
+            joined = " ".join(tokens)
+            # Word positions (start, end) of every occurrence of every key word.
+            hits = []
+            for kw in keywords:
+                for m in _word_pattern(kw).finditer(joined):
+                    start = joined[:m.start()].count(" ")
+                    hits.append((start, start + len(m.group(0).split()), kw))
+            hits.sort()
+            best = None  # the closest pair of two different key words
+            for i, a in enumerate(hits):
+                for b in hits[i + 1:]:
+                    if b[0] - a[1] > STORY_NEAR_WORDS:
+                        break
+                    # Different key words at separate places ("Beirut" inside
+                    # "Beirut Digital District" is the same mention, not two).
+                    if b[2] != a[2] and b[0] >= a[1] and (best is None or b[0] - a[1] < best[1][0] - best[0][1]):
+                        best = (a, b)
+            if not best:
+                continue
+            a, b = best
+            for kw in (a[2], b[2]):
+                if kw not in found:
+                    found.append(kw)
+            if len(mentions) < STORY_MAX_MENTIONS:
+                lo, hi = a[0], max(a[1], b[1])
+                pad = max(0, (STORY_CONTEXT_WORDS - (hi - lo)) // 2)
+                lo, hi = max(0, lo - pad), min(len(tokens), hi + pad)
+                mentions.append({"keywords": [a[2], b[2]], "keyword": f"{a[2]} + {b[2]}",
+                                 "page": url,
+                                 "context": ("…" if lo > 0 else "") + " ".join(tokens[lo:hi])
+                                            + ("…" if hi < len(tokens) else "")})
+    return {"keywords": keywords, "found": found, "mentions": mentions,
+            "rule": f"two key words within {STORY_NEAR_WORDS} words"}
 
 def _ref_number(x, prefix):
     """3, "3", "S3" or "[S3]" -> 3; anything else -> None."""
@@ -1394,6 +1567,8 @@ def restory_file(path):
     """Run only the story analysis for a saved check and save it back."""
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
+    if data.get("story"):
+        data["story_previous"] = data["story"]  # keep the story being replaced
     try:
         data["story"] = analyze_story(data)
     except Exception as e:
@@ -1417,7 +1592,7 @@ def recrawl_file(path):
 GROUPING_PROMPT = """Below is a JSON list of company or organization names taken from AI answers.
 Group the strings that refer to the SAME organization: abbreviations, full names,
 spelling or capitalization variants, and names with a suffix such as "Inc." or
-a city (e.g. "AUB" and "American University of Beirut"; "Coursera" and "Coursera.org").
+a city (e.g. "MIT" and "Massachusetts Institute of Technology"; "Acme" and "Acme.com").
 Rules:
 - Never put two different organizations in one group, even if they are related,
   partners, or have similar names. When unsure, keep them apart.
@@ -1645,18 +1820,46 @@ def analyze_competitors(data, exclude=None, regroup=False):
         "created": datetime.now().isoformat(timespec="seconds"),
     }
 
+def combine_exclusions(*sources):
+    """sources: (label, names) pairs, e.g. ("saved in the check", [...]).
+    Returns (names, where): the names without duplicates (case and spacing ignored,
+    first spelling kept) and, per name, the labels it came from."""
+    names, where, key_of = [], {}, {}
+    for label, items in sources:
+        for n in items or []:
+            n = " ".join(str(n).split())
+            if not n:
+                continue
+            k = n.lower()
+            if k not in key_of:
+                key_of[k] = n
+                names.append(n)
+                where[n] = []
+            if label not in where[key_of[k]]:
+                where[key_of[k]].append(label)
+    return names, where
+
 def reanalyze_file(path, exclude=None, regroup=False):
     """Rebuild the analysis of a saved check without asking any platform,
     and save it back into the same file. Reuses the saved name grouping
-    unless regroup is True. Returns the analysis."""
+    unless regroup is True.
+    Companies left out: the names saved in the check ("exclude", e.g. from the web
+    app's box), plus EXCLUDED_COMPETITORS, plus `exclude` (e.g. --exclude). The saved
+    "exclude" list itself is not changed. Returns the analysis, whose
+    "exclude_sources" says where each name came from."""
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
-    data["analysis"] = analyze_competitors(data, exclude, regroup)
+    saved = data.get("exclude") if isinstance(data.get("exclude"), list) else []
+    names, where = combine_exclusions(("saved in the check", saved),
+                                      ("EXCLUDED_COMPETITORS", EXCLUDED_COMPETITORS),
+                                      ("--exclude", exclude))
+    data["analysis"] = analyze_competitors(data, names, regroup)
+    data["analysis"]["exclude_sources"] = where
     save_results(data, path)
     return data["analysis"]
 
 def new_check_id(website):
-    """Unique and sortable, e.g. 20261202-153012-zaka-3f9a1c."""
+    """Unique and sortable, e.g. 20261202-153012-example-3f9a1c."""
     stem = re.sub(r"[^a-z0-9-]", "", domain_stem(normalize_website(website))) or "site"
     return f"{datetime.now():%Y%m%d-%H%M%S}-{stem}-{uuid.uuid4().hex[:6]}"
 
@@ -1672,11 +1875,11 @@ def save_results(results, path=None):
 def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platforms=None,
               workers=WORKERS, on_progress=None, *, openai_model=None,
               profile_only=False, prepared=None, check_id=None, deadline=DEADLINE,
-              on_questions=None, on_answer=None, exclude=None):
+              on_questions=None, on_answer=None, exclude=None, allow_fallback=True):
     """Run a whole check and return the results dictionary (also saved to
     results/<id>.json, whose path is in results["file"]).
 
-    website:      "zaka.ai", "www.zaka.ai" or a full https:// address.
+    website:      "example.com", "www.example.com" or a full https:// address.
     name, location: None = detect (one OpenAI web-search call, only if either is None).
                   location "" = leave it empty without detecting.
     runs:         runs per question.
@@ -1693,6 +1896,7 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
     on_questions: called once before asking, as on_questions(questions, platform_labels, runs).
     on_answer:    called with each finished record (same lock as on_progress, called first).
     exclude:      companies to leave out of the competitor analysis (default EXCLUDED_COMPETITORS).
+    allow_fallback: False = raise QuestionsUnavailable instead of using questions.txt.
     """
     started = time.time()
     check_id = check_id or new_check_id(website or "")
@@ -1719,7 +1923,8 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
         _notify(on_progress, STAGE_CRAWL, 0, 1)
         crawl_thread.start()
 
-    prep = prepared or prepare_check(website, name, location, on_progress=on_progress)
+    prep = prepared or prepare_check(website, name, location, on_progress=on_progress,
+                                     allow_fallback=allow_fallback)
     questions = prep["questions"]
 
     answer_model = openai_model or OPENAI_ANSWER_MODEL
@@ -1742,6 +1947,8 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
         "date": datetime.now().isoformat(timespec="seconds"),
         "models": {label: platform_models.get(label) for label, _ in chosen},  # answer model per platform
         "helper_model": OPENAI_MODEL,  # brand extraction, profile detection, question generation
+        # Company names asked to be left out of the comparison (what matched is in analysis.excluded).
+        "exclude": list(EXCLUDED_COMPETITORS if exclude is None else exclude),
         "records": [],
         "summary": None,
     }
@@ -1919,16 +2126,43 @@ def print_story(st):
     print(f"Your website says: {st['website_says']}")
     print(f"AI says:           {st['ai_says']}")
     print(f"Rating:            {st['rating']} of the story told")
+    print(f"Compared on:       {st.get('created')} with {st.get('model')}")
+    mi = st.get("model_input") or {}
+    if mi:
+        print(f"Sent to the model: {mi.get('website_chars', 0):,} characters of website text, "
+              f"{mi.get('total_chars', 0):,} in total; {mi.get('input_tokens')} input + "
+              f"{mi.get('output_tokens')} output tokens, about ${mi.get('estimated_cost_usd')}")
+    pages = st.get("pages") or []
+    print(f"We read {len(pages)} page{'' if len(pages) == 1 else 's'}:")
+    for u in pages:
+        print(f"  {u}")
+    print("Claims may be on pages we did not read.")
     for key, title in (("gets_right", "GETS RIGHT"), ("leaves_out", "LEAVES OUT"),
-                       ("gets_wrong", "GETS WRONG"), ("not_on_site", "AI SAYS, NOT STATED ON YOUR SITE")):
-        items = st[key]
+                       ("differs_from_site", "DIFFERS FROM YOUR SITE"),
+                       ("not_found_on_pages", "AI SAYS, NOT FOUND ON THE PAGES WE READ")):
+        items = st.get(key) or []
         print(f"\n{title} ({len(items)})")
         for it in items:
             print(f"  - {it['text']}")
-            if it.get("site_says"):
-                print(f"      site says: {it['site_says']}" + (f" ({it['page']})" if it.get("page") else ""))
+            if key == "differs_from_site":
+                platforms = ", ".join(dict.fromkeys(ev["platform"] for ev in it.get("evidence", [])))
+                print(f"      {it.get('topic') or 'detail'}: AI ({platforms}) says \"{it.get('ai_says')}\"")
+                print(f"      your site says \"{it.get('site_quote')}\" on {it.get('page')}"
+                      + ("" if it.get("site_quote_verified") else "  [exact words NOT found on the page]"))
+                print("      The site may describe a different offer, so check whether these are the same thing.")
+                continue
             if key == "leaves_out":
                 print(f"      page: {it['page']}")
+            kc = it.get("keyword_check")
+            if kc is not None:
+                print(f"      key words searched: {', '.join(kc['keywords']) or '(none given)'}")
+                if kc["mentions"]:
+                    for m in kc["mentions"]:
+                        pair = (f" (\"{m['keywords'][0]}\" and \"{m['keywords'][1]}\" close together)"
+                                if len(m.get("keywords") or []) > 1 else "")
+                        print(f"      Mentioned on {m['page']}{pair}: {m['context']} please check")
+                else:
+                    print("      Not found on the pages we read")
             for ev in it.get("evidence", []):
                 print(f"      [S{ev['n']}] {ev['platform']} | {ev['question'][:60]}")
                 print(f"           \"{ev['quote'][:200]}\"")
@@ -1958,7 +2192,12 @@ def main():
         if not os.path.isfile(path):
             raise SystemExit(f"No such file: {path}")
         print(f"Rebuilding the competitor analysis for {path} (no platform is asked)...")
-        print_analysis(reanalyze_file(path, EXCLUDED_COMPETITORS + args.exclude, args.regroup))
+        analysis = reanalyze_file(path, args.exclude, args.regroup)
+        where = analysis.get("exclude_sources") or {}
+        print("Companies to leave out:" if where else "Companies to leave out: (none)")
+        for n, labels in where.items():
+            print(f"  {n}  (from: {', '.join(labels)})")
+        print_analysis(analysis)
         print(f"\nSaved the analysis into {path}")
         return
     runs = args.runs or RUNS_PER_QUESTION
@@ -2005,7 +2244,7 @@ def main():
             print("Saving...")
 
     # The website is the only required input; keep just the host name.
-    website = normalize_website(ask("Brand website (e.g. zaka.ai): "))
+    website = normalize_website(ask("Brand website (e.g. example.com): "))
     if not website or "." not in website:
         raise SystemExit("No valid website given.")
     stem = domain_stem(website)
@@ -2052,6 +2291,12 @@ def main():
         for u in profile["pages_read"]:
             print(f"  {u}")
 
+    if prep["questions_source"] != "generated":
+        print("\n" + "!" * 70)
+        print("WARNING: questions couldn't be generated from this website, so the general")
+        print("questions in questions.txt are used instead. They are not about this")
+        print("company's own services, so the results say less about it.")
+        print("!" * 70)
     print(f"\n=== QUESTIONS ({prep['questions_source']}) ===")
     for i, q in enumerate(prep["questions"], 1):
         print(f"{i}. {q}")

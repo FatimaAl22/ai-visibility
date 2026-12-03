@@ -45,6 +45,8 @@ STAGE_WORDS = {
 }
 
 FRIENDLY_FAILURE = "Something went wrong while running the check. Please try again in a minute."
+NO_QUESTIONS = ("We couldn't read enough of this website to write questions. "
+                "Try another address.")
 
 
 def valid_website(raw):
@@ -64,7 +66,7 @@ def _set(check_id, **fields):
         _progress[check_id].update(fields)
 
 
-def _run(check_id, website, name, location, runs, workers):
+def _run(check_id, website, name, location, runs, workers, exclude):
     def on_progress(stage, done, total, platform, question):
         if stage == check.STAGE_CRAWL:  # runs alongside the other stages: its own line
             _set(check_id, site_check="done" if done else "running")
@@ -90,7 +92,9 @@ def _run(check_id, website, name, location, runs, workers):
     try:
         results = check.run_check(website, name=name, location=location, runs=runs,
                                   workers=workers, on_progress=on_progress, check_id=check_id,
-                                  on_questions=on_questions, on_answer=on_answer)
+                                  on_questions=on_questions, on_answer=on_answer,
+                                  exclude=check.EXCLUDED_COMPETITORS + exclude,
+                                  allow_fallback=False)  # never questions.txt here
         s = results["summary"]
         # Only a check where every answer failed with an error counts as failed;
         # answers that timed out are just "Didn't answer" in the report.
@@ -99,6 +103,9 @@ def _run(check_id, website, name, location, runs, workers):
                  message="None of the AI platforms answered. Please try again in a minute.")
         else:
             _set(check_id, state="done")
+    except check.QuestionsUnavailable as e:
+        app.logger.warning("check %s stopped: %s", check_id, e)
+        _set(check_id, state="failed", message=NO_QUESTIONS)
     except Exception as e:
         # Only the error type goes to the log (message scrubbed of keys);
         # the page gets a friendly sentence.
@@ -165,10 +172,10 @@ HOME = """<!DOCTYPE html>
     <div class="field">
       <label for="website">Website</label>
       <input type="text" id="website" name="website" value="{{ website }}"
-             placeholder="zaka.ai" autocomplete="url" autofocus>
-      <p class="hint">zaka.ai, www.zaka.ai or a full https:// address</p>
+             placeholder="example.com" autocomplete="url" autofocus>
+      <p class="hint">example.com, www.example.com or a full https:// address</p>
     </div>
-    <details {% if name or location %}open{% endif %}>
+    <details {% if name or location or exclude %}open{% endif %}>
       <summary>More options</summary>
       <div class="field">
         <label for="name">Company name (optional)</label>
@@ -178,8 +185,13 @@ HOME = """<!DOCTYPE html>
       <div class="field">
         <label for="location">Location (optional)</label>
         <input type="text" id="location" name="location" value="{{ location }}"
-               placeholder="Beirut, Lebanon" maxlength="100">
+               placeholder="City, Country" maxlength="100">
         <p class="hint">City, country. Leave empty to find it.</p>
+      </div>
+      <div class="field">
+        <label for="exclude">Companies to leave out of the comparison (separate with commas)</label>
+        <input type="text" id="exclude" name="exclude" value="{{ exclude }}" maxlength="500">
+        <p class="hint">Useful for partners or sister companies</p>
       </div>
     </details>
     <label class="check"><input type="checkbox" name="quick" value="1" {% if quick %}checked{% endif %}>
@@ -279,7 +291,7 @@ MESSAGE = """<!DOCTYPE html>
 
 
 def home_page(error=None, status=200, **values):
-    values = {k: values.get(k, "") for k in ("website", "name", "location", "quick")}
+    values = {k: values.get(k, "") for k in ("website", "name", "location", "exclude", "quick")}
     return render_template_string(HOME, style=STYLE, error=error, **values), status
 
 
@@ -293,15 +305,23 @@ def start():
     raw = (request.form.get("website") or "").strip()
     name = " ".join((request.form.get("name") or "").split())[:100]
     location = " ".join((request.form.get("location") or "").split())[:100]
+    exclude_raw = (request.form.get("exclude") or "")[:500]
+    # Comma-separated names, spaces tidied, duplicates dropped (same rules as --exclude).
+    exclude = []
+    for part in exclude_raw.split(","):
+        n = " ".join(part.split())[:100]
+        if n and n.lower() not in (e.lower() for e in exclude):
+            exclude.append(n)
+    exclude = exclude[:20]
     quick = request.form.get("quick") == "1"
-    form = dict(website=raw, name=name, location=location, quick=quick)
+    form = dict(website=raw, name=name, location=location, exclude=exclude_raw, quick=quick)
 
     if not raw:
-        return home_page("Please enter a website, for example zaka.ai.", 400, **form)
+        return home_page("Please enter a website, for example example.com.", 400, **form)
     website = valid_website(raw)
     if not website:
-        return home_page("That doesn't look like a website. Try something like zaka.ai "
-                         "or https://www.zaka.ai.", 400, **form)
+        return home_page("That doesn't look like a website. Try something like example.com "
+                         "or https://www.example.com.", 400, **form)
     if not _slots.acquire(blocking=False):
         return home_page(f"Busy: {MAX_RUNNING} checks are already running. "
                          "Try again in a minute.", 503, **form)
@@ -315,7 +335,7 @@ def start():
     workers = QUICK_WORKERS if quick else check.WORKERS
     try:
         threading.Thread(target=_run, args=(check_id, website, name or None, location or None,
-                                            runs, workers),
+                                            runs, workers, exclude),
                          daemon=True, name=f"check-{check_id}").start()
     except Exception:
         _slots.release()

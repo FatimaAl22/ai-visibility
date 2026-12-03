@@ -159,6 +159,17 @@ TEMPLATE = r"""<!DOCTYPE html>
   .story-list ul { margin: 0; padding-left: 18px; }
   .story-list li { margin: 0 0 10px; overflow-wrap: anywhere; }
   .story-list a { color: var(--muted); }
+  .story-pages { margin-top: 20px; padding-top: 12px; border-top: 1px solid var(--line); }
+  .story-pages h3 { margin: 0 0 6px; font-size: 14px; color: var(--muted); }
+  .story-pages ul { margin: 0; padding-left: 18px; font-size: 13px; }
+  .story-pages li { overflow-wrap: anywhere; }
+  .story-pages a { color: var(--muted); }
+  .story-meta { margin: 10px 0 0; }
+  .differs { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin: 8px 0 4px; }
+  .differs-side { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  .differs-side .name { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+  .differs-side a { font-size: 12px; overflow-wrap: anywhere; }
+  .mention { margin-top: 4px; }
 
   /* Can AI read your site? */
   .crawl-verdict { font-size: 18px; font-weight: 600; margin: 0 0 12px; display: flex; gap: 10px; align-items: center; }
@@ -623,7 +634,7 @@ TEMPLATE = r"""<!DOCTYPE html>
     }
     sec.append(panel, tallies);
 
-    // Brand strings that name us together with another company ("Beirut AI + ZAKA").
+    // Brand strings that name us together with another company ("Other Co + ACME").
     const joint = s.joint_entries || [];
     if (joint.length) {
       const box = el("div", "panel joint");
@@ -855,29 +866,66 @@ TEMPLATE = r"""<!DOCTYPE html>
                      little: "AI tells little of your story." };
     panel.append(cards, el("p", "story-rating " + (st.rating || ""), RATING[st.rating] || ""));
 
+    const link = (url, text) => {
+      const a = el("a", null, text || url); a.href = url; a.target = "_blank"; a.rel = "noopener";
+      return a;
+    };
     const LISTS = [
       ["gets_right", "Gets right", "ok"],
       ["leaves_out", "Leaves out", "warning"],
-      ["gets_wrong", "Gets wrong", "problem"],
-      ["not_on_site", "AI says, not stated on your site", "grey"],
+      ["differs_from_site", "Differs from your site", "warning"],
+      ["not_found_on_pages", "AI says, not found on the pages we read", "grey"],
     ];
     for (const [key, title, cls] of LISTS) {
-      const items = st[key] || [];
+      // Older checks: "not_on_site" was the grey list; "gets_wrong" had no side-by-side quotes.
+      const items = st[key] || (key === "not_found_on_pages" ? st.not_on_site : null) || [];
       const box = el("div", "story-list " + cls);
       box.append(el("h3", null, `${title} (${items.length})`));
       if (!items.length) {
-        box.append(el("p", "cell-note", key === "gets_wrong" ? "Nothing an AI said contradicts your website."
-                                                             : "Nothing here."));
+        box.append(el("p", "cell-note", key === "differs_from_site"
+          ? "No AI answer gave a different value for something your site states." : "Nothing here."));
+      }
+      if (key === "differs_from_site" && items.length) {
+        box.append(el("p", "cell-note",
+          "The site may describe a different offer, so check whether these are the same thing."));
       }
       const ul = el("ul");
       for (const it of items) {
         const li = el("li");
         li.append(el("div", null, it.text));
-        if (it.site_says) li.append(el("div", "cell-note", "Your site says: " + it.site_says));
+        if (key === "differs_from_site") {
+          // Side by side: what the AI said, and the site's own words with a link.
+          const pair = el("div", "differs");
+          const ai = el("div", "differs-side");
+          const platforms = [...new Set((it.evidence || []).map(e => e.platform))].join(", ");
+          ai.append(el("div", "name", `AI said (${platforms})`), el("div", null, `“${it.ai_says || "-"}”`));
+          const site = el("div", "differs-side");
+          site.append(el("div", "name", "Your site says"), el("div", null, `“${it.site_quote || "-"}”`));
+          if (it.page) site.append(el("div", "cell-note"), link(it.page));
+          if (it.site_quote_verified === false)
+            site.append(el("div", "cell-note", "These exact words weren't found on the page; check it."));
+          pair.append(ai, site);
+          li.append(pair);
+        }
+        // Key-word search on the full pages read (no model).
+        const kc = it.keyword_check;
+        if (kc) {
+          if (kc.mentions && kc.mentions.length) {
+            for (const m of kc.mentions) {
+              const note = el("div", "cell-note mention", "Mentioned on ");
+              const pair = m.keywords && m.keywords.length > 1
+                ? ` (“${m.keywords[0]}” and “${m.keywords[1]}” close together)` : "";
+              note.append(link(m.page), `${pair}: ${m.context} please check`);
+              li.append(note);
+            }
+          } else {
+            li.append(el("div", "cell-note", "Not found on the pages we read" +
+              (kc.keywords && kc.keywords.length ? ` (searched: ${kc.keywords.join(", ")})` : "")));
+          }
+        }
         if (key === "leaves_out" && it.page) {
           const note = el("div", "cell-note", "On your site: ");
-          const a = el("a", null, it.page); a.href = it.page; a.target = "_blank"; a.rel = "noopener";
-          note.append(a); li.append(note);
+          note.append(link(it.page)); li.append(note);
         }
         // Where the AI said it: platform and question, with the quote on hover.
         const seen = new Set();
@@ -893,6 +941,24 @@ TEMPLATE = r"""<!DOCTYPE html>
       }
       box.append(ul);
       panel.append(box);
+    }
+
+    // Always: how many pages the comparison read, with links.
+    const read = st.pages || [];
+    const pagesBox = el("div", "story-pages");
+    pagesBox.append(el("h3", null, `We read ${read.length} page${read.length === 1 ? "" : "s"}`));
+    const pul = el("ul");
+    for (const u of read) {
+      const li = el("li"); li.append(link(u)); pul.append(li);
+    }
+    pagesBox.append(pul, el("p", "cell-note", "Claims may be on pages we did not read."));
+    panel.append(pagesBox);
+    if (st.created || st.model) {
+      const when = st.created ? new Date(st.created) : null;
+      panel.append(el("p", "cell-note story-meta",
+        "Compared" + (when && !isNaN(when)
+          ? " on " + when.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "") +
+        (st.model ? ` with ${st.model}` : "") + "."));
     }
     sec.append(panel);
   }
