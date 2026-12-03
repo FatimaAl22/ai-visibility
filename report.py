@@ -1,6 +1,7 @@
 """Read results.json and write a self-contained report.html (no external files,
 except the brand's own favicon, loaded from Google's favicon service)."""
 import json
+from urllib.parse import urlencode
 import os
 from html import escape as html_escape
 
@@ -41,6 +42,8 @@ TEMPLATE = r"""<!DOCTYPE html>
   .logo .letter { font-size: 24px; font-weight: 700; color: var(--accent); }
   header h1 { margin: 0; font-size: 28px; }
   header p { margin: 2px 0 0; color: var(--muted); }
+  #based { overflow-wrap: anywhere; }
+  .check-again { display: inline-block; margin-top: 4px; font-size: 14px; }
   header a { color: var(--muted); }
 
   /* Sticky navigation bar */
@@ -100,6 +103,12 @@ TEMPLATE = r"""<!DOCTYPE html>
   .tally { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 18px; min-width: 130px; }
   .tally .name { color: var(--muted); font-size: 13px; }
   .tally .num { font-size: 22px; font-weight: 700; }
+
+  /* Sites AI relied on */
+  ol.rank.small li { margin-bottom: 8px; padding: 4px 10px; }
+  .src-pages { margin: 10px 0 0; padding-left: 20px; }
+  .src-pages li { margin: 0 0 6px; overflow-wrap: anywhere; }
+  .src-big { font-size: 22px; font-weight: 700; margin: 0 0 6px; }
 
   /* Competitor sections */
   .scroll-x { overflow-x: auto; }
@@ -269,6 +278,8 @@ TEMPLATE = r"""<!DOCTYPE html>
   <div>
     <h1 id="brand"></h1>
     <p id="date"></p>
+    <p id="based"></p>
+    __CHECK_AGAIN__
   </div>
   <div class="actions">
     __HOME_LINK__
@@ -325,6 +336,23 @@ TEMPLATE = r"""<!DOCTYPE html>
     dateP.append(a);
   }
 
+  // Based in: where the location came from (a detected page, or the person).
+  {
+    const pr = data.profile || {};
+    const based = document.getElementById("based");
+    if (pr.location) {
+      based.append(`Based in: ${pr.location} `);
+      if (pr.location_source === "user") based.append("(entered by you)");
+      else if (pr.location_source === "detected" && pr.location_page) {
+        const a = el("a", null, pr.location_page);
+        a.href = pr.location_page; a.target = "_blank"; a.rel = "noopener";
+        based.append("(detected from ", a, ")");
+      } else if (pr.location_source === "detected") based.append("(detected)");
+    } else {
+      based.append("Based in: not set");
+    }
+  }
+
   // Logo: the brand's own favicon, or a circle with its first letter.
   const logo = document.getElementById("logo");
   const showLetter = () => {
@@ -351,13 +379,16 @@ TEMPLATE = r"""<!DOCTYPE html>
     ["why", "Why AI picks them"],
     ["readable", "Can AI read your site?"],
     ["where", "Where competitors get picked"],
+    ["sources", "Sites AI relied on"],
+    ["linked", "Did AI link to your website?"],
     ["answers", "Every answer"],
     ["again", "Check again"],
     ["ask", "Ask AI yourself"],
   ];
   const builders = { score: buildScore, customer: buildCustomer, answers: buildAnswers,
                      recommends: buildRecommends, competitor: buildCompetitor, where: buildWhere,
-                     readable: buildReadable, story: buildStory };
+                     readable: buildReadable, story: buildStory,
+                     sources: buildSources, linked: buildLinked };
 
   const main = document.getElementById("sections");
   const track = document.getElementById("track");
@@ -964,6 +995,98 @@ TEMPLATE = r"""<!DOCTYPE html>
   }
 
   // ---------- Can AI read your site? (from data.crawl) ----------
+  // ---------- Sites AI relied on / Did AI link to your website? ----------
+  // Function declarations (not consts): the sections are built before this point runs.
+  function sourcesNote() {
+    return "Platforms differ in how they show their sources, so counts are approximate.";
+  }
+  function getSources(sec) {
+    const S = data.sources_analysis;
+    if (S && S.available) return S;
+    const p = el("div", "panel");
+    p.append(el("p", "soon", S && S.error
+      ? "The sources couldn't be analyzed for this check."
+      : "Run a new check to see the sites AI relied on."));
+    sec.append(p);
+    return null;
+  }
+  function platformList(counts) {
+    return Object.entries(counts || {}).map(([p, n]) => `${p} ${n}`).join(", ");
+  }
+  function domainList(domains, total, cls) {
+    const max = Math.max(1, ...domains.map(d => d.answers));
+    const list = el("ol", cls);
+    for (const d of domains) {
+      const li = el("li", d.is_us ? "us" : null);
+      const top = el("div", "rank-top");
+      top.append(el("span", "rank-name", d.is_us ? `${d.domain} (your site)` : d.domain),
+                 el("span", "rank-num", `cited in ${d.answers} of ${total} answers`));
+      const bar = el("div", "bar"); const fill = el("div");
+      fill.style.width = (100 * d.answers / max) + "%";
+      bar.append(fill);
+      li.append(top, bar, el("div", "cell-note", platformList(d.platforms)));
+      list.append(li);
+    }
+    return list;
+  }
+  function buildSources(sec) {
+    const S = getSources(sec);
+    if (!S) return;
+    const panel = el("div", "panel");
+    panel.append(el("p", "cell-note",
+      `${S.answers_with_sources} of ${S.answers} answers cited at least one web page. ` +
+      "Each site is counted once per answer."));
+    const top = (S.top_domains || []).slice(0, 10);
+    if (!top.length) panel.append(el("p", null, "No answer cited a web page."));
+    else panel.append(domainList(top, S.answers, "rank"));
+
+    const C = S.competitor_not_us || { answers: 0, top_domains: [] };
+    panel.append(el("h3", null, "Cited when a competitor was named but you weren't"));
+    if (!C.answers) panel.append(el("p", "cell-note", "No answer named a competitor without you."));
+    else if (!C.top_domains.length)
+      panel.append(el("p", "cell-note", `${C.answers} answers named a competitor without you, but cited no pages.`));
+    else {
+      panel.append(el("p", "cell-note", `In the ${C.answers} answers that named a competitor but not you:`));
+      panel.append(domainList(C.top_domains.slice(0, 5), C.answers, "rank small"));
+    }
+    if (S.answers_with_redirect_sources)
+      panel.append(el("p", "cell-note", `${S.answers_with_redirect_sources} answers gave only redirect ` +
+        "addresses, so their sites are taken from the page titles."));
+    panel.append(el("p", "cell-note", sourcesNote()));
+    sec.append(panel);
+  }
+  function buildLinked(sec) {
+    const S = getSources(sec);
+    if (!S) return;
+    const U = S.us || { answers: 0, pages: [] };
+    const panel = el("div", "panel");
+    if (!U.answers) {
+      panel.append(el("p", "verdict notnamed", "No answer linked to your website."));
+    } else {
+      panel.append(el("p", "src-big", `${U.answers} of ${S.answers} answers linked to you`));
+      panel.append(el("p", "cell-note", "By platform: " + platformList(U.platforms)));
+      const list = el("ul", "src-pages");
+      for (const p of U.pages || []) {
+        const li = el("li");
+        if (p.url) {
+          const a = el("a", null, p.url); a.href = p.url; a.target = "_blank"; a.rel = "noopener";
+          li.append(a);
+        } else {
+          li.append("A page of your site (the platform gave only a redirect address)");
+        }
+        li.append(el("span", "cell-note",
+          ` · cited in ${p.answers} answer${p.answers === 1 ? "" : "s"} (${platformList(p.platforms)})`));
+        list.append(li);
+      }
+      panel.append(el("h3", null, "Pages of your site that were cited"), list);
+    }
+    const noSrc = Object.entries(S.no_sources || {})
+      .map(([p, v]) => `${p} ${v.no_sources} of ${v.answers}`).join(", ");
+    if (noSrc) panel.append(el("p", "cell-note", `Answers with no sources at all: ${noSrc}.`));
+    panel.append(el("p", "cell-note", sourcesNote()));
+    sec.append(panel);
+  }
+
   function buildReadable(sec) {
     const c = data.crawl;
     const panel = el("div", "panel");
@@ -1095,10 +1218,20 @@ def build_report(data, home_link=None):
     # Embed the data safely inside <script>: escape "<" so text like "</script>"
     # in an answer can't end the block early.
     embedded = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
-    link = ""
+    link = again = ""
     if home_link:
         link = f'<a class="btn home-link" href="{html_escape(home_link, quote=True)}">Check another website</a>'
-    return TEMPLATE.replace("__HOME_LINK__", link).replace("__DATA__", embedded)
+        # "Wrong details? Check again": the home page with the website, name and
+        # location filled in through the address. Nothing else goes in it.
+        prof = data.get("profile") or {}
+        params = {k: v for k, v in (("website", data.get("website")), ("name", data.get("brand")),
+                                    ("location", prof.get("location"))) if v}
+        params["options"] = "1"
+        url = home_link + ("&" if "?" in home_link else "?") + urlencode(params)
+        again = (f'<a class="check-again home-link" href="{html_escape(url, quote=True)}">'
+                 "Wrong details? Check again</a>")
+    return (TEMPLATE.replace("__HOME_LINK__", link).replace("__CHECK_AGAIN__", again)
+            .replace("__DATA__", embedded))
 
 
 def main():

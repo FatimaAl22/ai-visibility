@@ -3,7 +3,7 @@ from functools import partial
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import urllib.request, urllib.error, urllib.robotparser
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse, parse_qsl, urlencode
 from html.parser import HTMLParser
 from datetime import datetime
 from dotenv import load_dotenv
@@ -99,13 +99,106 @@ def anthropic_client():
             api_key=os.getenv("ANTHROPIC_API_KEY"), timeout=60.0, max_retries=0)
     return _anthropic_client
 
+# ---------- Cited sources (url, title and domain only; never page text) ----------
+
+# Query parameters that only track the click, dropped from saved addresses.
+TRACKING_PARAMS = {"gclid", "fbclid", "msclkid", "yclid", "dclid", "mc_cid", "mc_eid",
+                   "_hsenc", "_hsmkt", "srsltid", "igshid", "ref_src", "ref_url"}
+
+def clean_url(url):
+    """Drop tracking parameters (utm_*, gclid, ...) and the #fragment
+    (including #:~:text= highlights). The rest of the address is kept."""
+    try:
+        p = urlparse((url or "").strip())
+    except ValueError:
+        return url
+    if p.scheme not in ("http", "https"):
+        return url
+    query = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
+             if not k.lower().startswith("utm_") and k.lower() not in TRACKING_PARAMS]
+    return urlunparse(p._replace(query=urlencode(query, doseq=True), fragment=""))
+
+def url_domain(url):
+    """"https://www.Example.com:443/a" -> "example.com" ("" if there is none)."""
+    try:
+        host = (urlparse(url or "").hostname or "").lower()
+    except ValueError:
+        return ""
+    return host.removeprefix("www.")
+
+_DOMAIN_LIKE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$", re.I)
+# Gemini's grounding chunks point to a Google redirect, not to the page itself.
+_REDIRECT_HOSTS = ("vertexaisearch.cloud.google.com",)
+
+def make_source(url, title):
+    """One cited source: {"url", "title", "domain", "url_known"}.
+    url_known is False when the platform gave only a redirect address: the
+    domain then comes from the title when the title looks like a domain."""
+    title = " ".join(str(title or "").split())[:300] or None
+    host = url_domain(url)
+    if host.endswith(_REDIRECT_HOSTS):
+        t = (title or "").lower().removeprefix("www.")
+        return {"url": url, "title": title,
+                "domain": t if _DOMAIN_LIKE.match(t) else None, "url_known": False}
+    return {"url": clean_url(url), "title": title, "domain": host or None, "url_known": True}
+
+def dedupe_sources(sources):
+    """One entry per page in one answer: the same cleaned address, or (when only
+    a redirect is known) the same domain and title."""
+    out, seen = [], set()
+    for s in sources:
+        if not s.get("url") and not s.get("domain"):
+            continue
+        key = (("url", s["url"].rstrip("/").lower()) if s.get("url_known")
+               else ("redirect", s.get("domain"), (s.get("title") or "").lower()))
+        if key not in seen:
+            seen.add(key)
+            out.append(s)
+    return out
+
+def openai_sources(response):
+    """OpenAI Responses API: the url_citation annotations on the message's output_text."""
+    found = []
+    for item in getattr(response, "output", None) or []:
+        if getattr(item, "type", None) != "message":
+            continue
+        for part in getattr(item, "content", None) or []:
+            for ann in getattr(part, "annotations", None) or []:
+                if getattr(ann, "type", None) == "url_citation" and getattr(ann, "url", None):
+                    found.append(make_source(ann.url, getattr(ann, "title", None)))
+    return dedupe_sources(found)
+
+def gemini_sources(response):
+    """Gemini: grounding_metadata.grounding_chunks[].web (uri, title). The uri is
+    a vertexaisearch redirect; the title is usually the site's domain."""
+    found = []
+    meta = getattr(response.candidates[0], "grounding_metadata", None) if response.candidates else None
+    for chunk in getattr(meta, "grounding_chunks", None) or []:
+        web = getattr(chunk, "web", None)
+        if web is not None and (getattr(web, "uri", None) or getattr(web, "title", None)):
+            found.append(make_source(getattr(web, "uri", None), getattr(web, "title", None)))
+    return dedupe_sources(found)
+
+def anthropic_sources(blocks):
+    """Anthropic: the web_search_result_location citations on the answer's text
+    blocks (url, title). cited_text and encrypted fields are not kept."""
+    found = []
+    for b in blocks:
+        if getattr(b, "type", None) != "text":
+            continue
+        for c in getattr(b, "citations", None) or []:
+            if getattr(c, "type", None) == "web_search_result_location" and getattr(c, "url", None):
+                found.append(make_source(c.url, getattr(c, "title", None)))
+    return dedupe_sources(found)
+
 def ask_openai(question, model=None):
+    """Returns (answer text, {"sources": [...]})."""
     r = openai_client.responses.create(
         model=model or OPENAI_ANSWER_MODEL,
         tools=[{"type": "web_search"}],  # current tool type ("web_search_preview" is legacy)
         input=question,
     )
-    return r.output_text
+    return r.output_text, {"sources": openai_sources(r)}
 
 def _gemini_should_retry(e):
     """True for a 503 (overloaded), a 504 deadline, or a client-side timeout."""
@@ -141,7 +234,7 @@ def ask_gemini(question):
                     tools=[GEMINI_SEARCH_TOOL],
                     thinking_config=types.ThinkingConfig(thinking_level=GEMINI_THINKING_LEVEL)),
             )
-            return r.text, {"searches": gemini_search_info(r)}
+            return r.text, {"searches": gemini_search_info(r), "sources": gemini_sources(r)}
         except Exception as e:
             if attempt == GEMINI_RETRIES or not _gemini_should_retry(e):
                 raise  # reported by the question loop, which moves on
@@ -186,6 +279,7 @@ def with_rate_limit_retry(fn, label):
 ANTHROPIC_WEB_SEARCH = {"type": "web_search_20250305", "name": "web_search", "max_uses": 3}
 
 def ask_anthropic(question):
+    """Returns (answer text, {"sources": [...]})."""
     messages = [{"role": "user", "content": question}]
     for _ in range(3):  # a long search turn may pause; continue it at most twice
         r = anthropic_client().messages.create(
@@ -208,7 +302,9 @@ def ask_anthropic(question):
     blocks = list(r.content)
     last_search = max((i for i, b in enumerate(blocks)
                        if b.type in ("server_tool_use", "web_search_tool_result")), default=-1)
-    return "".join(b.text for b in blocks[last_search + 1:] if b.type == "text")
+    answer = blocks[last_search + 1:]
+    return ("".join(b.text for b in answer if b.type == "text"),
+            {"sources": anthropic_sources(answer)})
 
 def extract_brands(answer):
     r = openai_client.chat.completions.create(
@@ -378,6 +474,7 @@ Reply with JSON only, no other text, in this shape:
   "city": "the city where it is based, or null if you can't find it",
   "country": "the country where it is based, or null if you can't find it",
   "countries_served": ["countries it serves", "..."],
+  "location_source": "the URL of the one page that states the city, or null",
   "sources": ["URLs of the pages you used", "..."]
 }}
 Only state what the sources support; use null or [] when unsure.
@@ -417,8 +514,36 @@ def detect_identity(website, site_text=""):
                 if getattr(a, "type", "") == "url_citation" and a.url not in sources:
                     sources.append(a.url)
     sources = list(dict.fromkeys(re.sub(r"[?&]utm_source=openai$", "", s) for s in sources))
+    loc_src = d.get("location_source")
+    loc_src = clean_url(loc_src) if isinstance(loc_src, str) and loc_src.startswith("http") else None
     return {"name": clean(d.get("name")), "location": location,
+            "location_source": loc_src if location else None,
             "countries_served": served, "sources": sources}
+
+def _site_pages(site_text):
+    """Split fetch_site_text()'s text back into (page url, page text) pairs."""
+    parts = re.split(r"(?:^|\n\n)\[(https?://[^\]\s]+)\]\n", site_text or "")
+    return list(zip(parts[1::2], parts[2::2]))
+
+def confirm_location(location, source, website, site_text):
+    """Is a detected location backed by something we can point to?
+    Confirmed when the city name appears (as a whole word) in the website text we
+    read, or when the page the detection cited is on the company's own domain.
+    Returns {"confirmed": bool, "how": "site_text" | "own_domain" | None,
+             "page": the page that states it (or the cited source), "city": ...}."""
+    city = (location or "").split(",")[0].strip()
+    result = {"confirmed": False, "how": None, "page": source, "city": city or None}
+    if not city:
+        return result
+    pat = _word_pattern(city)
+    for url, page_text in _site_pages(site_text):
+        if pat.search(page_text):
+            return {**result, "confirmed": True, "how": "site_text", "page": url}
+    ours = url_domain("https://" + normalize_website(website or ""))
+    src = url_domain(source) if source else ""
+    if ours and src and (src == ours or src.endswith("." + ours)):
+        return {**result, "confirmed": True, "how": "own_domain"}
+    return result
 
 PROFILE_PROMPT = """You are helping test whether AI assistants recommend a company.
 Below is text from the company's website. Reply with JSON only, in this shape:
@@ -587,7 +712,13 @@ def detect_company(website, on_progress=None):
         detected = detect_identity(website, site[0] if site else "")
     except Exception as e:
         warnings.append(f"Detection failed: {type(e).__name__}: {e}")
+    detected["location_check"] = confirm_location(
+        detected.get("location"), detected.get("location_source"), website,
+        site[0] if site else "")
     return {"site": site, "detected": detected, "warnings": [scrub_secrets(w) for w in warnings]}
+
+class LocationUnconfirmed(Exception):
+    """The detected location isn't backed by the website or a page on its domain."""
 
 class QuestionsUnavailable(Exception):
     """The website couldn't be read well enough to write questions."""
@@ -595,11 +726,13 @@ class QuestionsUnavailable(Exception):
 MIN_SITE_CHARS = 300  # less visible text than this: the site probably needs JavaScript
 
 def prepare_check(website, name=None, location=None, company=None, on_progress=None,
-                  allow_fallback=True):
+                  allow_fallback=True, require_confirmed_location=False):
     """Everything before the platforms are asked: the website, the company's
     name and location, and the questions.
     allow_fallback: when questions can't be generated, use questions.txt (True, for the
     command line) or raise QuestionsUnavailable (False, for the web app).
+    require_confirmed_location: when the location is detected (location None) and
+    confirm_location() can't back it, raise LocationUnconfirmed instead of using it.
     name / location: None = detect it; "" (location only) = leave it empty.
     Detection runs only if name or location is None. company: a detect_company()
     result to reuse instead of reading and detecting again."""
@@ -627,13 +760,21 @@ def prepare_check(website, name=None, location=None, company=None, on_progress=N
                                        "countries_served": [], "sources": []}
 
     brand = " ".join((name or "").split()) or detected["name"] or stem.capitalize()
+    check_loc = detected.get("location_check") or {}
+    location_page = None
     if location is None:
-        location = detected["location"]
+        if require_confirmed_location and not check_loc.get("confirmed"):
+            raise LocationUnconfirmed(
+                f"detected {detected['location']!r}, not confirmed" if detected["location"]
+                else "no location found")
+        location = detected["location"] if check_loc.get("confirmed") else None
         location_source = "detected" if location else None
+        location_page = check_loc.get("page") if location else None
     else:
         location = " ".join(location.split()) or None
         location_source = ("detected" if location and location == detected["location"]
-                           else "user" if location else None)
+                           and check_loc.get("confirmed") else "user" if location else None)
+        location_page = check_loc.get("page") if location_source == "detected" else None
 
     # The brand counts as named if an answer lists the name or the domain stem
     # as a whole word. Very short stems would match too much.
@@ -647,7 +788,9 @@ def prepare_check(website, name=None, location=None, company=None, on_progress=N
         "detected": company["detected"] is not None,  # False when name and location were given
         "brand": brand,
         "location": location,
-        "location_source": location_source,
+        "location_source": location_source,   # "detected", "user" or None
+        "location_page": location_page,       # the page that states it (detected only)
+        "location_check": check_loc or None,  # how the detected location was checked
         "match_names": match_names,
     }
 
@@ -728,6 +871,7 @@ def _answer_one(question, name, ask, run, match_names, deadline=DEADLINE):
         "timed_out": False,        # True = no answer within the deadline ("Didn't answer")
         "seconds": None,           # how long the answer call took, retries and waits included
         "rate_limit_retries": 0,   # 429 retries for this answer
+        "sources": [],             # pages the answer cited: {url, title, domain, url_known}
     }
     if name == "Gemini":
         record["retries"] = 0      # Gemini 503/504/timeout retries for this answer
@@ -747,7 +891,7 @@ def _answer_one(question, name, ask, run, match_names, deadline=DEADLINE):
             record["rate_limit_retries"] = live.get("rate_limit_retries", 0)
             if name == "Gemini":
                 record["retries"] = live.get("gemini_retries", 0)
-        # A platform may return (text, extra fields), e.g. Gemini's "searches".
+        # A platform may return (text, extra fields): "sources", Gemini's "searches".
         if isinstance(reply, tuple):
             reply, extra = reply
             record.update(extra)
@@ -1587,6 +1731,85 @@ def recrawl_file(path):
     save_results(data, path)
     return data["crawl"]
 
+# ---------- Sites AI relied on (from saved sources; no platform calls) ----------
+
+SOURCES_TOP = 20  # domains kept in the analysis (the report shows 10)
+
+def analyze_sources(data):
+    """Which sites the answers cited. Uses only the saved "sources" of each record.
+    Returns {"available": False, ...} for older checks saved without sources."""
+    records = data.get("records") or []
+    if not any("sources" in r for r in records):
+        return {"available": False,
+                "message": "Run a new check to see the sites AI relied on."}
+    answered = [r for r in records if r.get("error") is None]
+    platforms = list(dict.fromkeys(r["platform"] for r in records))
+    ours = url_domain("https://" + normalize_website(data.get("website") or ""))
+
+    def is_ours(domain):
+        return bool(ours) and (domain == ours or domain.endswith("." + ours))
+
+    def tally(recs):
+        """domain -> answers citing it (once per answer), with platforms."""
+        counts, per = Counter(), {}
+        for r in recs:
+            for d in {s.get("domain") for s in r.get("sources") or [] if s.get("domain")}:
+                counts[d] += 1
+                per.setdefault(d, Counter())[r["platform"]] += 1
+        return [{"domain": d, "answers": n, "platforms": dict(per[d]), "is_us": is_ours(d)}
+                for d, n in sorted(counts.items(), key=lambda x: (-x[1], x[0]))]
+
+    # Our own site: which answers linked to it, and which of our pages.
+    our_answers, our_pages = [], {}
+    for r in answered:
+        mine = [s for s in r.get("sources") or [] if s.get("domain") and is_ours(s["domain"])]
+        if not mine:
+            continue
+        our_answers.append(r)
+        for s in mine:
+            key = s["url"] if s.get("url_known") else None  # None = address not given
+            p = our_pages.setdefault(key, {"url": key, "title": s.get("title"),
+                                           "answers": 0, "platforms": Counter()})
+            p["answers"] += 1
+            p["platforms"][r["platform"]] += 1
+    pages = sorted(our_pages.values(), key=lambda p: (p["url"] is None, -p["answers"], p["url"] or ""))
+    for p in pages:
+        p["platforms"] = dict(p["platforms"])
+
+    # Answers that named another company but not us.
+    competitor_only = [r for r in answered if not r.get("position") and r.get("other_brands")]
+
+    no_sources = {p: {"answers": sum(1 for r in answered if r["platform"] == p),
+                      "no_sources": sum(1 for r in answered
+                                        if r["platform"] == p and not r.get("sources"))}
+                  for p in platforms}
+    with_redirects = sum(1 for r in answered
+                         if any(not s.get("url_known") for s in r.get("sources") or []))
+    return {
+        "available": True,
+        "date": datetime.now().isoformat(timespec="seconds"),
+        "our_domain": ours,
+        "answers": len(answered),                 # answers that came back
+        "answers_with_sources": sum(1 for r in answered if r.get("sources")),
+        "top_domains": tally(answered)[:SOURCES_TOP],
+        "us": {"answers": len(our_answers),
+               "platforms": dict(Counter(r["platform"] for r in our_answers)),
+               "pages": pages},
+        "competitor_not_us": {"answers": len(competitor_only),
+                              "top_domains": tally(competitor_only)[:SOURCES_TOP]},
+        "no_sources": no_sources,                 # per platform
+        "answers_with_redirect_sources": with_redirects,  # real page address not known
+        "note": "Platforms differ in how they show their sources, so counts are approximate.",
+    }
+
+def resources_file(path):
+    """Rebuild the sources analysis for a saved check and save it back."""
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    data["sources_analysis"] = analyze_sources(data)
+    save_results(data, path)
+    return data["sources_analysis"]
+
 # ---------- Competitor analysis (from saved answers; no platform calls) ----------
 
 GROUPING_PROMPT = """Below is a JSON list of company or organization names taken from AI answers.
@@ -1875,7 +2098,8 @@ def save_results(results, path=None):
 def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platforms=None,
               workers=WORKERS, on_progress=None, *, openai_model=None,
               profile_only=False, prepared=None, check_id=None, deadline=DEADLINE,
-              on_questions=None, on_answer=None, exclude=None, allow_fallback=True):
+              on_questions=None, on_answer=None, exclude=None, allow_fallback=True,
+              require_confirmed_location=False):
     """Run a whole check and return the results dictionary (also saved to
     results/<id>.json, whose path is in results["file"]).
 
@@ -1897,6 +2121,7 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
     on_answer:    called with each finished record (same lock as on_progress, called first).
     exclude:      companies to leave out of the competitor analysis (default EXCLUDED_COMPETITORS).
     allow_fallback: False = raise QuestionsUnavailable instead of using questions.txt.
+    require_confirmed_location: True = raise LocationUnconfirmed for an unconfirmed detected location.
     """
     started = time.time()
     check_id = check_id or new_check_id(website or "")
@@ -1924,7 +2149,8 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
         crawl_thread.start()
 
     prep = prepared or prepare_check(website, name, location, on_progress=on_progress,
-                                     allow_fallback=allow_fallback)
+                                     allow_fallback=allow_fallback,
+                                     require_confirmed_location=require_confirmed_location)
     questions = prep["questions"]
 
     answer_model = openai_model or OPENAI_ANSWER_MODEL
@@ -1995,6 +2221,12 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
     except Exception as e:  # the check itself is still good without it
         results["analysis"] = {"error": scrub_secrets(f"{type(e).__name__}: {e}")}
         log.warning(f"*** Competitor analysis failed: {results['analysis']['error']}")
+    try:
+        results["sources_analysis"] = analyze_sources(results)
+    except Exception as e:  # the check itself is still good without it
+        results["sources_analysis"] = {"available": False,
+                                       "error": scrub_secrets(f"{type(e).__name__}: {e}")}
+        log.warning(f"*** Sources analysis failed: {results['sources_analysis']['error']}")
 
     _notify(on_progress, STAGE_STORY, len(tasks), len(tasks))
     try:
@@ -2036,6 +2268,9 @@ def parse_args():
     ap.add_argument("--recrawl", metavar="FILE",
                     help="run only the \"Can AI read your site?\" check for a saved check, "
                          "e.g. results/<id>.json, and save it into that file (no AI calls)")
+    ap.add_argument("--resources", metavar="FILE",
+                    help="rebuild \"Sites AI relied on\" for a saved check, e.g. results/<id>.json, "
+                         "from its saved sources, and save it into that file (no AI calls)")
     ap.add_argument("--deadline", type=int, metavar="N",
                     help=f"seconds to wait for one answer before recording it as "
                          f"\"Didn't answer\" (default {DEADLINE})")
@@ -2102,6 +2337,44 @@ def print_analysis(a, top_n=10):
         print(f"They beat you most on: {b['question']} (them {b['them']}, you {b['us']})")
     else:
         print(f"{t['name']} doesn't beat you on any question.")
+
+def print_sources(s, top_n=10):
+    print("\n=== SITES AI RELIED ON ===")
+    if s.get("error"):
+        print(f"(Couldn't build it: {s['error']})")
+        return
+    if not s.get("available"):
+        print(s.get("message") or "Run a new check to see the sites AI relied on.")
+        return
+    n = s["answers"]
+    print(f"{s['answers_with_sources']} of {n} answers cited at least one source.")
+    for i, d in enumerate(s["top_domains"][:top_n], 1):
+        plats = ", ".join(f"{p} {c}" for p, c in d["platforms"].items())
+        print(f"{i:>3}. {d['domain']}{'  <- you' if d['is_us'] else ''}: "
+              f"cited in {d['answers']} of {n} answers ({plats})")
+    c = s["competitor_not_us"]
+    print(f"\nCited when a competitor was named but you weren't ({c['answers']} answers):")
+    for d in c["top_domains"][:5]:
+        print(f"     {d['domain']}: {d['answers']} answers")
+    if not c["top_domains"]:
+        print("     (none)")
+    u = s["us"]
+    print(f"\n=== DID AI LINK TO YOUR WEBSITE ({s['our_domain']})? ===")
+    if u["answers"]:
+        print(f"{u['answers']} of {n} answers linked to you "
+              f"({', '.join(f'{p} {c}' for p, c in u['platforms'].items())})")
+        for p in u["pages"]:
+            print(f"     {p['url'] or '(a page; the platform gave only a redirect)'}: "
+                  f"{p['answers']} answers")
+    else:
+        print("No answer linked to your website.")
+    print("\nAnswers with no sources:")
+    for p, v in s["no_sources"].items():
+        print(f"     {p}: {v['no_sources']} of {v['answers']}")
+    if s.get("answers_with_redirect_sources"):
+        print(f"({s['answers_with_redirect_sources']} answers gave only redirect addresses; "
+              "their domains come from the titles.)")
+    print(s["note"])
 
 def print_crawl(c):
     if c.get("error"):
@@ -2178,6 +2451,14 @@ def main():
         print(f"Comparing how the website and the AIs describe the company, for {path}...")
         print_story(restory_file(path))
         print(f"\nSaved the story into {path}")
+        return
+    if args.resources:
+        path = args.resources
+        if not os.path.isfile(path):
+            raise SystemExit(f"No such file: {path}")
+        print(f"Rebuilding the sites AI relied on for {path} (no AI calls)...")
+        print_sources(resources_file(path))
+        print(f"\nSaved the analysis into {path}")
         return
     if args.recrawl:
         path = args.recrawl
@@ -2256,7 +2537,14 @@ def main():
     detected = company["detected"]
     print("\n=== DETECTED ===")
     print(f"Name:             {detected['name'] or '(not found)'}")
+    chk = detected.get("location_check") or {}
     print(f"Based in:         {detected['location'] or '(not found)'}")
+    if detected["location"]:
+        print(f"Location source:  {detected.get('location_source') or '(none given)'}")
+        print("Confirmed:        " + (
+            f"yes, \"{chk.get('city')}\" is on {chk.get('page')}" if chk.get("how") == "site_text"
+            else f"yes, the source is on the company's own site" if chk.get("how") == "own_domain"
+            else "NO"))
     print(f"Countries served: {', '.join(detected['countries_served']) or '(not found)'}")
     print("Sources:")
     for s in detected["sources"] or ["(none)"]:
@@ -2265,9 +2553,26 @@ def main():
     # Enter accepts what was detected; anything typed replaces it.
     default_name = detected["name"] or stem.capitalize()
     brand = ask(f"\nBrand name [{default_name}] (Enter to accept, or type another): ") or default_name
-    if detected["location"]:
+    if detected["location"] and chk.get("confirmed"):
         location = ask(f"Location [{detected['location']}] (Enter to accept, or type another): ") \
                    or detected["location"]
+    elif detected["location"]:
+        # Never accepted with just Enter: it has to be typed.
+        print("\n" + "!" * 70)
+        print(f"WARNING: the detected location \"{detected['location']}\" couldn't be confirmed.")
+        print("Its city isn't in the website text we read, and the cited page isn't on the")
+        print("company's own site. Please type the location yourself.")
+        print("!" * 70)
+        location = ""
+        for _ in range(3):
+            location = ask("Location (city, country), or type none to leave it empty: ")
+            if location:
+                break
+            print("Please type the location; Enter alone doesn't accept the detected one.")
+        if not location:
+            raise SystemExit("No location typed. Run again and type the city and country.")
+        if location.lower() == "none":
+            location = ""
     else:
         print("The location couldn't be found.")
         location = ask("Location (city, country), or Enter to leave it empty: ")  # "" = empty
@@ -2370,6 +2675,7 @@ def main():
         print(line)
 
     print_analysis(results.get("analysis") or {"error": "missing"}, top_n=5)
+    print_sources(results.get("sources_analysis") or {"error": "missing"})
     print_crawl(results.get("crawl") or {"error": "missing"})
     print_story(results.get("story") or {"error": "missing"})
 

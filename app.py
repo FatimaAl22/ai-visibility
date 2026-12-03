@@ -45,6 +45,8 @@ STAGE_WORDS = {
 }
 
 FRIENDLY_FAILURE = "Something went wrong while running the check. Please try again in a minute."
+NO_LOCATION = ("We couldn't confirm where this company is based. Add its city and country "
+               "under More options and try again.")
 NO_QUESTIONS = ("We couldn't read enough of this website to write questions. "
                 "Try another address.")
 
@@ -94,7 +96,9 @@ def _run(check_id, website, name, location, runs, workers, exclude):
                                   workers=workers, on_progress=on_progress, check_id=check_id,
                                   on_questions=on_questions, on_answer=on_answer,
                                   exclude=check.EXCLUDED_COMPETITORS + exclude,
-                                  allow_fallback=False)  # never questions.txt here
+                                  allow_fallback=False,  # never questions.txt here
+                                  # an unconfirmed detected location stops the check
+                                  require_confirmed_location=True)
         s = results["summary"]
         # Only a check where every answer failed with an error counts as failed;
         # answers that timed out are just "Didn't answer" in the report.
@@ -103,6 +107,9 @@ def _run(check_id, website, name, location, runs, workers, exclude):
                  message="None of the AI platforms answered. Please try again in a minute.")
         else:
             _set(check_id, state="done")
+    except check.LocationUnconfirmed as e:
+        app.logger.warning("check %s stopped: %s", check_id, e)
+        _set(check_id, state="failed", message=NO_LOCATION, retry_options=True)
     except check.QuestionsUnavailable as e:
         app.logger.warning("check %s stopped: %s", check_id, e)
         _set(check_id, state="failed", message=NO_QUESTIONS)
@@ -175,7 +182,7 @@ HOME = """<!DOCTYPE html>
              placeholder="example.com" autocomplete="url" autofocus>
       <p class="hint">example.com, www.example.com or a full https:// address</p>
     </div>
-    <details {% if name or location or exclude %}open{% endif %}>
+    <details {% if name or location or exclude or options %}open{% endif %}>
       <summary>More options</summary>
       <div class="field">
         <label for="name">Company name (optional)</label>
@@ -219,11 +226,11 @@ PROGRESS = """<!DOCTYPE html>
 <script>
   const id = {{ check_id|tojson }};
   const $ = (x) => document.getElementById(x);
-  function fail(message) {
+  function fail(message, retry) {
     const box = $("box");
     box.textContent = "";
     const p = document.createElement("p"); p.className = "error"; p.textContent = message;
-    const a = document.createElement("a"); a.className = "btn"; a.href = "/"; a.textContent = "Try again";
+    const a = document.createElement("a"); a.className = "btn"; a.href = retry || "/"; a.textContent = "Try again";
     box.append(p, a);
   }
   async function poll() {
@@ -237,7 +244,7 @@ PROGRESS = """<!DOCTYPE html>
       return setTimeout(poll, 2000);
     }
     if (s.state === "done") { location.href = "/report/" + encodeURIComponent(id); return; }
-    if (s.state === "failed") return fail(s.message);
+    if (s.state === "failed") return fail(s.message, s.retry_url);
     $("stage").textContent = s.stage_text;
     const pct = s.total ? Math.round(100 * s.done / s.total) : 0;
     $("bar").style.width = pct + "%";
@@ -291,13 +298,26 @@ MESSAGE = """<!DOCTYPE html>
 
 
 def home_page(error=None, status=200, **values):
-    values = {k: values.get(k, "") for k in ("website", "name", "location", "exclude", "quick")}
+    values = {k: values.get(k, "") for k in ("website", "name", "location", "exclude", "quick",
+                                             "options")}
     return render_template_string(HOME, style=STYLE, error=error, **values), status
 
 
 @app.get("/")
 def home():
-    return home_page()
+    # "Check again" links prefill the form through the address: website, name and
+    # location only (each tidied and cut to 100 characters); options=1 opens More options.
+    args = {k: " ".join((request.args.get(k) or "").split())[:100]
+            for k in ("website", "name", "location")}
+    return home_page(options=request.args.get("options") == "1", **args)
+
+
+def retry_url(website, name=None, location=None, options=False):
+    """The home page with the form filled in (no keys or other data in the address)."""
+    params = {k: v for k, v in (("website", website), ("name", name), ("location", location)) if v}
+    if options:
+        params["options"] = "1"
+    return url_for("home", **params)
 
 
 @app.post("/start")
@@ -330,6 +350,7 @@ def start():
     with _lock:
         _progress[check_id] = {"state": "running", "stage": "starting", "done": 0, "total": 0,
                                "platform": None, "question": None, "website": website,
+                               "name": name or None, "location": location or None,
                                "started": time.time()}
     runs = 1 if quick else check.RUNS_PER_QUESTION
     workers = QUICK_WORKERS if quick else check.WORKERS
@@ -371,6 +392,9 @@ def status(check_id):
     out["stage_text"] = STAGE_WORDS.get(p["stage"], "Working")
     if p["state"] == "failed":
         out["message"] = p.get("message") or FRIENDLY_FAILURE
+        # "Try again" keeps what was typed; More options opens for a location problem.
+        out["retry_url"] = retry_url(p.get("website"), p.get("name"), p.get("location"),
+                                     bool(p.get("retry_options")))
     return jsonify(out)
 
 
