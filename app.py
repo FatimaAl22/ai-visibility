@@ -33,6 +33,7 @@ HOST_RE = re.compile(r"^(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a
 
 STAGE_WORDS = {
     "starting": "Starting",
+    check.STAGE_CRAWL: "Checking your site",
     check.STAGE_READING: "Reading the website",
     check.STAGE_DETECTING: "Finding the company",
     check.STAGE_QUESTIONS: "Writing questions",
@@ -64,6 +65,9 @@ def _set(check_id, **fields):
 
 def _run(check_id, website, name, location, runs, workers):
     def on_progress(stage, done, total, platform, question):
+        if stage == check.STAGE_CRAWL:  # runs alongside the other stages: its own line
+            _set(check_id, site_check="done" if done else "running")
+            return
         _set(check_id, stage=stage, done=done, total=total,
              platform=platform, question=question)
 
@@ -194,6 +198,7 @@ PROGRESS = """<!DOCTYPE html>
     <p class="stage" id="stage">Starting</p>
     <div class="bar" role="progressbar" aria-valuemin="0" id="barwrap"><div id="bar"></div></div>
     <p class="muted" id="count"></p>
+    <p class="muted" id="sitecheck"></p>
     <div class="now" id="now"></div>
     <div class="scroll"><table class="live" id="live" hidden></table></div>
   </div>
@@ -225,6 +230,8 @@ PROGRESS = """<!DOCTYPE html>
     $("bar").style.width = pct + "%";
     $("barwrap").setAttribute("aria-valuenow", s.done); $("barwrap").setAttribute("aria-valuemax", s.total);
     $("count").textContent = s.total ? `${s.done} of ${s.total} answers done` : "";
+    $("sitecheck").textContent = s.site_check === "running" ? "Checking your site: in progress…"
+                               : s.site_check === "done" ? "Checking your site: done ✓" : "";
     $("now").textContent = s.platform ? `Last answer: ${s.platform}, “${s.question}”` : "";
     if (s.table) drawTable(s.table);
     setTimeout(poll, 2000);
@@ -338,7 +345,8 @@ def status(check_id):
         if os.path.exists(results_path(check_id)):
             return jsonify({"state": "done"})
         return jsonify({"error": "not found"}), 404
-    out = {k: p.get(k) for k in ("state", "stage", "done", "total", "platform", "question", "table")}
+    out = {k: p.get(k) for k in ("state", "stage", "done", "total", "platform", "question", "table",
+                                 "site_check")}
     out["stage_text"] = STAGE_WORDS.get(p["stage"], "Working")
     if p["state"] == "failed":
         out["message"] = p.get("message") or FRIENDLY_FAILURE

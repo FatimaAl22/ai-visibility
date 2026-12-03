@@ -125,6 +125,19 @@ TEMPLATE = r"""<!DOCTYPE html>
   .dot.them.on { background: var(--warn); }
   .legend { margin-top: 10px; }
 
+  /* Can AI read your site? */
+  .crawl-verdict { font-size: 18px; font-weight: 600; margin: 0 0 12px; display: flex; gap: 10px; align-items: center; }
+  ul.checklist { list-style: none; margin: 0; padding: 0; }
+  ul.checklist li { display: flex; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+  .mark { flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center;
+          font-size: 13px; font-weight: 700; color: #0b1220; }
+  .mark.ok { background: var(--good); }
+  .mark.warning { background: var(--warn); }
+  .mark.problem { background: var(--bad); }
+  .check-title { font-weight: 600; }
+  .evidence { overflow-wrap: anywhere; }
+  .crawl-note { margin: 12px 0 0; }
+
   /* What a customer saw */
   .chat { display: flex; flex-direction: column; gap: 12px; }
   .bubble { padding: 12px 16px; border-radius: 14px; max-width: 85%; }
@@ -297,7 +310,8 @@ TEMPLATE = r"""<!DOCTYPE html>
     ["ask", "Ask AI yourself"],
   ];
   const builders = { score: buildScore, customer: buildCustomer, answers: buildAnswers,
-                     recommends: buildRecommends, competitor: buildCompetitor, where: buildWhere };
+                     recommends: buildRecommends, competitor: buildCompetitor, where: buildWhere,
+                     readable: buildReadable };
 
   const main = document.getElementById("sections");
   const track = document.getElementById("track");
@@ -754,6 +768,38 @@ TEMPLATE = r"""<!DOCTYPE html>
     table.append(thead, tbody);
     wrap.append(table);
     panel.append(wrap);
+    sec.append(panel);
+  }
+
+  // ---------- Can AI read your site? (from data.crawl) ----------
+  function buildReadable(sec) {
+    const c = data.crawl;
+    const panel = el("div", "panel");
+    if (!c || c.error) {
+      panel.append(el("p", "soon", c && c.error
+        ? "The site check couldn't run for this check."
+        : "No site check for this check yet. Run: python check.py --recrawl results/" +
+          (data.id || "<id>") + ".json"));
+      return sec.append(panel);
+    }
+    const head = el("p", "crawl-verdict " + c.level);
+    head.append(el("span", "mark " + c.level, c.level === "ok" ? "✓" : c.level === "warning" ? "!" : "✕"),
+                c.verdict);
+    panel.append(head);
+    const list = el("ul", "checklist");
+    for (const x of c.checks) {
+      const li = el("li");
+      const mark = el("span", "mark " + x.status, x.status === "ok" ? "✓" : x.status === "warning" ? "!" : "✕");
+      mark.setAttribute("aria-label", x.status);
+      const body = el("div");
+      body.append(el("div", "check-title", x.title), el("div", null, x.meaning),
+                  el("div", "cell-note evidence", x.evidence));
+      li.append(mark, body);
+      list.append(li);
+    }
+    panel.append(list, el("p", "cell-note crawl-note",
+      "This simulates how crawlers see your page. Real crawlers can behave differently, and some " +
+      "sites block by network address, which this can't test."));
     sec.append(panel);
   }
 
