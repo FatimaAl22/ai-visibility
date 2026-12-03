@@ -241,6 +241,29 @@ def position_of(names, brands):
     """Position only; see find_brand."""
     return find_brand(names, brands)[0]
 
+# Words and signs that join two companies in one brand string:
+# "Beirut AI / ZAKA", "Zaka & Beirut AI", "Beirut AI + ZAKA", "ZAKA x Beirut AI",
+# "Beirut AI and ZAKA", "Beirut AI (in partnership with ZAKA)".
+_JOINT_SPLIT = re.compile(
+    r"\s*(?:[/&+|,;×]|\s(?:and|x|with|in\s+partnership\s+with|partnered\s+with|"
+    r"together\s+with|in\s+collaboration\s+with|powered\s+by|by)\s)\s*", re.I)
+
+def joint_partners(names, brand):
+    """The other companies named in a brand string that names ours together
+    with another one, e.g. "Beirut AI + ZAKA" -> ["Beirut AI"]. [] when the
+    string is only ours ("ZAKA AI", "Zaka-AI", "ZAKA (Beirut)") or not ours."""
+    if isinstance(names, str):
+        names = [names]
+    patterns = [_name_pattern(n) for n in names if n and n.strip()]
+    if not any(p.search(brand) for p in patterns):
+        return []
+    unbracketed = " ".join(re.sub(r"[()\[\]{}]", " ", brand).split())  # "(with X)" -> "with X"
+    parts = [p.strip(" \"'.-–—:") for p in _JOINT_SPLIT.split(unbracketed)]
+    parts = [p for p in parts if re.search(r"[^\W\d_]", p)]  # keep parts with letters
+    if len(parts) < 2 or not any(any(pt.search(p) for pt in patterns) for p in parts):
+        return []
+    return [p for p in parts if not any(pt.search(p) for pt in patterns)]
+
 # ---------- Question generation from the brand's website ----------
 
 class _PageParser(HTMLParser):
@@ -526,6 +549,7 @@ STAGE_DETECTING = "detecting_company"
 STAGE_QUESTIONS = "generating_questions"
 STAGE_ASKING = "asking_platforms"
 STAGE_ANSWER = "answer_done"        # after every finished answer
+STAGE_ANALYZING = "analyzing_competitors"
 STAGE_SAVING = "saving"
 
 def _notify(on_progress, stage, done=0, total=0, platform=None, question=None):
@@ -676,6 +700,8 @@ def _answer_one(question, name, ask, run, match_names, deadline=DEADLINE):
         "brands": [],
         "position": None,
         "matched_as": None,        # the exact listed brand string that matched
+        "joint_entries": [],       # strings naming us with another company: counted for us
+        "other_brands": [],        # the other companies listed (joint entries left out)
         "error": None,             # why there is no answer ("timed out", or the error)
         "timed_out": False,        # True = no answer within the deadline ("Didn't answer")
         "seconds": None,           # how long the answer call took, retries and waits included
@@ -707,6 +733,14 @@ def _answer_one(question, name, ask, run, match_names, deadline=DEADLINE):
         record["brands"] = with_rate_limit_retry(
             lambda: extract_brands(record["answer"]), "Brand extraction")
         record["position"], record["matched_as"] = find_brand(match_names, record["brands"])
+        # A string naming us together with another company ("Beirut AI + ZAKA")
+        # counts for us (above) and never as a mention of the other company.
+        record["joint_entries"] = [
+            {"brand": b, "position": i, "with": partners}
+            for i, b in enumerate(record["brands"], start=1)
+            if (partners := joint_partners(match_names, b))]
+        record["other_brands"] = [b for b in record["brands"]
+                                  if find_brand(match_names, [b])[0] is None]
     except Exception as e:
         record["error"] = scrub_secrets(f"{type(e).__name__}: {e}")
     return record
@@ -775,10 +809,206 @@ def summarize(records, questions, platform_names, runs, workers, deadline=DEADLI
         ],
         # each distinct matched brand string -> how many answers it appeared in
         "matched_as": dict(Counter(r["matched_as"] for r in named if r.get("matched_as")).most_common()),
+        # Brand strings that name us together with another company, for review.
+        # Each counts for us, and not for the other company.
+        "joint_entries": [
+            {"brand": j["brand"], "with": j["with"], "position": j["position"],
+             "platform": r["platform"], "question": r["question"], "run": r["run"]}
+            for r in succeeded for j in r.get("joint_entries", [])],
+        # Other companies: in how many answers each was listed (joint entries left out).
+        "other_brands": dict(Counter(b for r in succeeded
+                                     for b in dict.fromkeys(r.get("other_brands", []))).most_common()),
         "timing": timing,
         "workers": workers,
         "deadline_seconds": deadline,
     }
+
+# ---------- Competitor analysis (from saved answers; no platform calls) ----------
+
+GROUPING_PROMPT = """Below is a JSON list of company or organization names taken from AI answers.
+Group the strings that refer to the SAME organization: abbreviations, full names,
+spelling or capitalization variants, and names with a suffix such as "Inc." or
+a city (e.g. "AUB" and "American University of Beirut"; "Coursera" and "Coursera.org").
+Rules:
+- Never put two different organizations in one group, even if they are related,
+  partners, or have similar names. When unsure, keep them apart.
+- A string that names two different organizations stays in a group of its own.
+- Every input string must appear in exactly one group, spelled exactly as given.
+- The group name is the organization's clearest common name.
+Reply with JSON only: {"groups": {"Group name": ["variant", "..."], "...": ["..."]}}"""
+
+def _match_names_of(data):
+    names = (data.get("profile") or {}).get("match_names")
+    if names:
+        return names
+    stem = domain_stem(normalize_website(data.get("website") or "")) if data.get("website") else ""
+    return [n for n in (data.get("brand", "").lower(), stem if len(stem) >= 3 else "") if n]
+
+def other_brands_of(record, match_names):
+    """The record's other companies: saved, or worked out from its brands list
+    with the same rules (our names and joint entries are ours, not theirs)."""
+    if record.get("other_brands") is not None:
+        return record["other_brands"]
+    return [b for b in record.get("brands") or [] if find_brand(match_names, [b])[0] is None]
+
+def _group_by_lowercase(strings):
+    groups = {}
+    for s in strings:
+        groups.setdefault(" ".join(s.lower().split()), []).append(s)
+    # Name each group after its first-seen spelling.
+    return {v[0]: v for v in groups.values()}
+
+def group_company_names(strings, counts=None):
+    """One call to the cheaper model: {group name: [variants]}, covering every
+    string exactly once. Falls back to grouping by lowercase text.
+    Returns (groups, info) where info says how it was grouped."""
+    strings = list(dict.fromkeys(strings))
+    if len(strings) < 2:
+        return {s: [s] for s in strings}, {"method": "none needed"}
+    try:
+        r = with_rate_limit_retry(lambda: openai_client.chat.completions.create(
+            model=OPENAI_MODEL,
+            response_format={"type": "json_object"},
+            messages=[{"role": "system", "content": GROUPING_PROMPT},
+                      {"role": "user", "content": json.dumps(strings, ensure_ascii=False)}],
+        ), "Name grouping")
+        raw = json.loads(r.choices[0].message.content)["groups"]
+        if not isinstance(raw, dict):
+            raise ValueError("groups is not an object")
+        known, seen, groups = set(strings), set(), {}
+        for name, variants in raw.items():
+            if not isinstance(name, str) or not isinstance(variants, list):
+                continue
+            # Keep only real input strings, each once (the model may invent or repeat).
+            vs = [v for v in variants if isinstance(v, str) and v in known and v not in seen]
+            if vs:
+                seen.update(vs)
+                name = " ".join(name.split()) or vs[0]
+                groups.setdefault(name, []).extend(vs)
+        for s in strings:  # anything the model left out stays on its own
+            if s not in seen:
+                groups.setdefault(s, []).append(s)
+        return groups, {"method": "model", "model": OPENAI_MODEL}
+    except Exception as e:
+        return _group_by_lowercase(strings), {
+            "method": "lowercase", "error": scrub_secrets(f"{type(e).__name__}: {e}")}
+
+def analyze_competitors(data):
+    """Who else the AI platforms recommend, from the saved records only.
+    Returns the "analysis" block for the check's JSON."""
+    match_names = _match_names_of(data)
+    ok = [r for r in data.get("records", []) if r.get("error") is None]
+    platforms = list(dict.fromkeys(
+        list((data.get("models") or {}).keys()) + [r["platform"] for r in data.get("records", [])]))
+    questions = list(dict.fromkeys(
+        (data.get("questions") or []) + [r["question"] for r in data.get("records", [])]))
+    total = len(ok)
+
+    # 1. Other-company strings per answer, and how often each string appears.
+    others_by_record = [other_brands_of(r, match_names) for r in ok]
+    string_counts = Counter(s for others in others_by_record for s in dict.fromkeys(others))
+    groups, grouping_info = group_company_names(sorted(string_counts, key=lambda s: -string_counts[s]))
+    canonical = {v: name for name, vs in groups.items() for v in vs}
+
+    def blank():
+        return {"named": 0, "answers": total, "best_position": None,
+                "per_platform": {p: {"named": 0, "answers": sum(1 for r in ok if r["platform"] == p)}
+                                 for p in platforms},
+                "per_question": {q: {"named": 0, "answers": sum(1 for r in ok if r["question"] == q)}
+                                 for q in questions},
+                "_cells": Counter()}  # (question, platform) -> answers named in
+
+    def count(stats, r, pos):
+        stats["named"] += 1
+        stats["per_platform"][r["platform"]]["named"] += 1
+        stats["per_question"][r["question"]]["named"] += 1
+        stats["_cells"][(r["question"], r["platform"])] += 1
+        if pos and (stats["best_position"] is None or pos < stats["best_position"]):
+            stats["best_position"] = pos
+
+    # 2. Count each company once per answer, with its best position in that answer.
+    companies = {}
+    for r, others in zip(ok, others_by_record):
+        others = set(others)
+        best = {}
+        for i, b in enumerate(r.get("brands") or [], start=1):
+            if b in others:
+                c = canonical.get(b, b)
+                best.setdefault(c, i)
+        for b in others:  # in case a string isn't in the brands list
+            best.setdefault(canonical.get(b, b), None)
+        for c, pos in best.items():
+            count(companies.setdefault(c, blank()), r, pos)
+
+    us = blank()
+    for r in ok:
+        if r.get("position"):
+            count(us, r, r["position"])
+
+    def finish(name, st, is_us=False):
+        best_q = max(questions, key=lambda q: st["per_question"][q]["named"], default=None)
+        out = {"name": name, "is_us": is_us,
+               "variants": [] if is_us else groups.get(name, [name]),
+               "named": st["named"], "answers": total, "best_position": st["best_position"],
+               "per_platform": st["per_platform"],
+               "per_question": [{"question": q, **st["per_question"][q]} for q in questions],
+               "strongest_question": ({"question": best_q, **st["per_question"][best_q]}
+                                      if best_q and st["per_question"][best_q]["named"] else None)}
+        return out
+
+    ranked = sorted(companies.items(),
+                    key=lambda kv: (-kv[1]["named"], kv[1]["best_position"] or 999, kv[0].lower()))
+    company_list = [finish(n, st) for n, st in ranked]
+    us_out = finish(data.get("brand", "Us"), us, is_us=True)
+
+    # 3. Top competitor: named in the most answers.
+    top = None
+    if ranked:
+        top_name, top_st = ranked[0]
+        grid, gaps = [], []
+        for q in questions:
+            cells = {p: {"us": us["_cells"][(q, p)], "them": top_st["_cells"][(q, p)],
+                         "answers": sum(1 for r in ok if r["question"] == q and r["platform"] == p)}
+                     for p in platforms}
+            us_q, them_q = us["per_question"][q]["named"], top_st["per_question"][q]["named"]
+            grid.append({"question": q, "us": us_q, "them": them_q, "platforms": cells})
+            gaps.append((them_q - us_q, q, us_q, them_q))
+        margin, q, us_q, them_q = max(gaps, key=lambda g: g[0]) if gaps else (0, None, 0, 0)
+        top = {
+            "name": top_name,
+            "variants": groups.get(top_name, [top_name]),
+            "named": top_st["named"], "us_named": us["named"], "answers": total,
+            "per_platform": {p: {"us": us["per_platform"][p]["named"],
+                                 "them": top_st["per_platform"][p]["named"],
+                                 "answers": us["per_platform"][p]["answers"]} for p in platforms},
+            "grid": grid,
+            "biggest_gap": ({"question": q, "us": us_q, "them": them_q, "margin": margin}
+                            if margin > 0 else None),
+        }
+
+    return {
+        "answers": total,
+        "platforms": platforms,
+        "questions": questions,
+        "match_names": match_names,
+        "us": us_out,
+        "companies": company_list,          # every other company, most named first
+        "top_competitor": top,
+        "we_beat_everyone": bool(us["named"] and all(us["named"] > c["named"] for c in company_list)),
+        "grouping": {**grouping_info,
+                     "groups": groups,      # group name -> the strings merged into it
+                     "merged": {n: vs for n, vs in groups.items() if len(vs) > 1}},
+        "created": datetime.now().isoformat(timespec="seconds"),
+    }
+
+def reanalyze_file(path):
+    """Rebuild the analysis of a saved check without asking any platform,
+    and save it back into the same file. Returns the analysis."""
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    data["analysis"] = analyze_competitors(data)
+    save_results(data, path)
+    return data["analysis"]
 
 def new_check_id(website):
     """Unique and sortable, e.g. 20261202-153012-zaka-3f9a1c."""
@@ -887,6 +1117,12 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
     results["records"] = records
     results["summary"] = summarize(records, questions, [label for label, _ in chosen], runs,
                                    workers, deadline)
+    _notify(on_progress, STAGE_ANALYZING, len(tasks), len(tasks))
+    try:
+        results["analysis"] = analyze_competitors(results)
+    except Exception as e:  # the check itself is still good without it
+        results["analysis"] = {"error": scrub_secrets(f"{type(e).__name__}: {e}")}
+        log.warning(f"*** Competitor analysis failed: {results['analysis']['error']}")
     results["seconds"] = round(time.time() - started, 1)
     _notify(on_progress, STAGE_SAVING, len(tasks), len(tasks))
     results["file"] = save_results(results)
@@ -906,6 +1142,9 @@ def parse_args():
                     help=f"runs per question this run (default {RUNS_PER_QUESTION})")
     ap.add_argument("--workers", type=int, metavar="N",
                     help=f"answer calls running at once (default {WORKERS})")
+    ap.add_argument("--reanalyze", metavar="FILE",
+                    help="rebuild the competitor analysis of a saved check, e.g. "
+                         "results/<id>.json, without asking any platform, and save it into that file")
     ap.add_argument("--deadline", type=int, metavar="N",
                     help=f"seconds to wait for one answer before recording it as "
                          f"\"Didn't answer\" (default {DEADLINE})")
@@ -927,8 +1166,53 @@ def parse_args():
         args.platforms = list(dict.fromkeys(names))  # keep order, drop repeats
     return args
 
+def print_analysis(a, top_n=10):
+    """The competitor analysis as plain text."""
+    if a.get("error"):
+        print(f"Competitor analysis failed: {a['error']}")
+        return
+    g = a["grouping"]
+    print(f"\n=== WHO AI RECOMMENDS (top {top_n}, out of {a['answers']} answers) ===")
+    print(f"Names grouped by: {g['method']}" + (f" ({g['model']})" if g.get("model") else "")
+          + (f" - fell back because: {g['error']}" if g.get("error") else ""))
+    ranking = sorted(a["companies"] + [a["us"]],
+                     key=lambda c: (-c["named"], c["best_position"] or 999, not c["is_us"]))
+    shown = ranking[:top_n]
+    if a["us"] not in shown:
+        shown.append(a["us"])
+    for c in shown:
+        rank = ranking.index(c) + 1
+        print(f"{rank:>3}. {c['name']}{'  <- you' if c['is_us'] else ''}: named in {c['named']} of "
+              f"{c['answers']} answers" + (f", best #{c['best_position']}" if c["best_position"] else ""))
+        if len(c["variants"]) > 1:
+            print(f"       merged: {' | '.join(c['variants'])}")
+    t = a["top_competitor"]
+    print("\n=== VS TOP COMPETITOR ===")
+    if not t:
+        print("No other company was named.")
+        return
+    print(f"Top competitor: {t['name']} - named in {t['named']} of {t['answers']} answers "
+          f"(you: {t['us_named']})")
+    print("Per platform: " + ", ".join(f"{p} you {v['us']} / them {v['them']}"
+                                       for p, v in t["per_platform"].items()))
+    if a["we_beat_everyone"]:
+        print("You were named in more answers than any other company.")
+    if t["biggest_gap"]:
+        b = t["biggest_gap"]
+        print(f"They beat you most on: {b['question']} (them {b['them']}, you {b['us']})")
+    else:
+        print(f"{t['name']} doesn't beat you on any question.")
+
 def main():
     args = parse_args()
+    if args.reanalyze:
+        path = args.reanalyze
+        if not os.path.isfile(path):
+            raise SystemExit(f"No such file: {path}")
+        print(f"Rebuilding the competitor analysis for {path} (no platform is asked)...")
+        print_analysis(reanalyze_file(path))
+        print(f"\nSaved the analysis into {path}")
+        return
     runs = args.runs or RUNS_PER_QUESTION
     workers = args.workers or WORKERS
     deadline = args.deadline or DEADLINE
@@ -962,8 +1246,10 @@ def main():
             print(f"\nAsking {total} answers...")
         elif stage == STAGE_ANSWER:
             print(f"  [{done}/{total}] {platform}: {question[:70]}", flush=True)
+        elif stage == STAGE_ANALYZING:
+            print("\nComparing competitors...")
         elif stage == STAGE_SAVING:
-            print("\nSaving...")
+            print("Saving...")
 
     # The website is the only required input; keep just the host name.
     website = normalize_website(ask("Brand website (e.g. zaka.ai): "))
@@ -1057,6 +1343,11 @@ def main():
     print(f"Named first: {summary['named_first']} time(s)")
     print("Matched as: " + (", ".join(f"{s} x{n}" for s, n in summary["matched_as"].items())
                             or "(no matches)"))
+    if summary["joint_entries"]:
+        print("Joint entries (counted for us, not for the other company) - please review:")
+        for j in summary["joint_entries"]:
+            print(f"  \"{j['brand']}\" with {', '.join(j['with'])} | {j['platform']} run {j['run']}"
+                  f" #{j['position']} | {j['question'][:60]}")
     print("Per platform: " + ", ".join(
         f"{n} {p['named']}/{p['answers']} runs" for n, p in summary["per_platform"].items()))
     print("Per question:")
@@ -1078,6 +1369,8 @@ def main():
         if t["timed_out"]:
             line += f" | timed out {t['timed_out']}"
         print(line)
+
+    print_analysis(results.get("analysis") or {"error": "missing"}, top_n=5)
 
     # The latest check is also written to results.json, as before.
     latest = save_results(results, os.path.join(HERE, "results.json"))

@@ -92,9 +92,38 @@ TEMPLATE = r"""<!DOCTYPE html>
   .score .big { font-size: 20px; font-weight: 600; margin: 0; }
   .score .small { color: var(--muted); margin: 6px 0 0; }
   .tallies { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 16px; }
+  .panel.joint { margin-top: 16px; }
+  .panel.joint h3 { margin: 0 0 4px; font-size: 16px; }
+  .panel.joint ul { margin: 10px 0 0; padding-left: 20px; }
+  .panel.joint li { margin: 6px 0; overflow-wrap: anywhere; }
+  .panel.joint li .cell-note { display: inline; }
   .tally { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 18px; min-width: 130px; }
   .tally .name { color: var(--muted); font-size: 13px; }
   .tally .num { font-size: 22px; font-weight: 700; }
+
+  /* Competitor sections */
+  .scroll-x { overflow-x: auto; }
+  ol.rank { margin: 12px 0 0; padding-left: 28px; }
+  ol.rank li { margin: 0 0 14px; padding: 6px 10px; border-radius: 8px; }
+  ol.rank li.us { background: rgba(96, 165, 250, .12); outline: 1px solid rgba(96, 165, 250, .5); }
+  .rank-top { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .rank-name { font-weight: 600; overflow-wrap: anywhere; }
+  .rank-num { color: var(--muted); font-size: 14px; }
+  .bar { height: 8px; border-radius: 99px; background: var(--bg); margin-top: 6px; overflow: hidden; }
+  .bar div { height: 100%; background: #6b7280; border-radius: 99px; }
+  li.us .bar div { background: var(--accent); }
+  .versus { display: flex; gap: 12px; flex-wrap: wrap; }
+  .tally.us { border-color: var(--accent); }
+  .tally.them { border-color: var(--warn); }
+  table.vs td, table.where td { border-top: 1px solid var(--line); }
+  table.vs td:first-child { min-width: 220px; }
+  .dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%;
+         margin-right: 5px; vertical-align: middle; border: 2px solid; }
+  .dot.us { border-color: var(--accent); }
+  .dot.them { border-color: var(--warn); }
+  .dot.us.on { background: var(--accent); }
+  .dot.them.on { background: var(--warn); }
+  .legend { margin-top: 10px; }
 
   /* What a customer saw */
   .chat { display: flex; flex-direction: column; gap: 12px; }
@@ -230,7 +259,7 @@ TEMPLATE = r"""<!DOCTYPE html>
   dateP.textContent = "Checked on " +
     (isNaN(d) ? data.date : d.toLocaleString(undefined, { dateStyle: "long", timeStyle: "short" }));
   if (data.website) {
-    dateP.append(" · ");
+    dateP.append(" Â· ");
     const a = el("a", null, data.website);
     a.href = "https://" + data.website;
     a.target = "_blank"; a.rel = "noopener";
@@ -267,7 +296,8 @@ TEMPLATE = r"""<!DOCTYPE html>
     ["again", "Check again"],
     ["ask", "Ask AI yourself"],
   ];
-  const builders = { score: buildScore, customer: buildCustomer, answers: buildAnswers };
+  const builders = { score: buildScore, customer: buildCustomer, answers: buildAnswers,
+                     recommends: buildRecommends, competitor: buildCompetitor, where: buildWhere };
 
   const main = document.getElementById("sections");
   const track = document.getElementById("track");
@@ -533,7 +563,7 @@ TEMPLATE = r"""<!DOCTYPE html>
     panel.querySelector(".big").textContent =
       `AI named you in ${s.answers_named} of ${s.answers_succeeded} answers`;
     panel.querySelector(".small").textContent = `Named first in ${s.named_first} answer(s)` +
-      (s.answers_timed_out ? ` · ${s.answers_timed_out} didn't answer in time (not counted)` : "");
+      (s.answers_timed_out ? ` Â· ${s.answers_timed_out} didn't answer in time (not counted)` : "");
 
     const tallies = el("div", "tallies");
     for (const name of platforms) {
@@ -543,6 +573,25 @@ TEMPLATE = r"""<!DOCTYPE html>
       tallies.append(box);
     }
     sec.append(panel, tallies);
+
+    // Brand strings that name us together with another company ("Beirut AI + ZAKA").
+    const joint = s.joint_entries || [];
+    if (joint.length) {
+      const box = el("div", "panel joint");
+      box.append(el("h3", null, `Joint mentions to review (${joint.length})`),
+        el("p", "cell-note", "These name you together with another company. They count for you, " +
+                             "and not for the other company."));
+      const list = el("ul");
+      for (const j of joint) {
+        const li = el("li");
+        li.append(el("strong", null, `â€œ${j.brand}â€`),
+          ` with ${j.with.join(", ")} Â· ${j.platform}, run ${j.run}, #${j.position} Â· `,
+          el("span", "cell-note", j.question));
+        list.append(li);
+      }
+      box.append(list);
+      sec.append(box);
+    }
   }
 
   // The first question, exactly as a customer asking the AI would have seen it.
@@ -564,6 +613,147 @@ TEMPLATE = r"""<!DOCTYPE html>
       r.position ? `${r.platform} named you #${r.position} in this answer.`
                  : `${r.platform} did not name you in this answer.`);
     panel.append(chat, v);
+    sec.append(panel);
+  }
+
+  // ---------- Competitor sections (from data.analysis) ----------
+  // A function, not a const: the section builders run before this point in the script.
+  function getAnalysis() { return data.analysis && !data.analysis.error ? data.analysis : null; }
+  function noAnalysis(sec) {
+    const p = el("div", "panel");
+    p.append(el("p", "soon", data.analysis && data.analysis.error
+      ? "The competitor analysis couldn't be built for this check."
+      : "No competitor analysis for this check yet. Run: python check.py --reanalyze results/" +
+        (data.id || "<id>") + ".json"));
+    sec.append(p);
+  }
+  function variantsNote(c) {
+    return c.variants && c.variants.length > 1 ? "Also listed as: " +
+      c.variants.filter(v => v !== c.name).join(", ") : "";
+  }
+
+  function buildRecommends(sec) {
+    const A = getAnalysis();
+    if (!A) return noAnalysis(sec);
+    const ranking = [...A.companies, A.us].sort((a, b) =>
+      b.named - a.named || (a.best_position || 999) - (b.best_position || 999) || (a.is_us ? -1 : 1));
+    const shown = ranking.slice(0, 10);
+    if (!shown.includes(A.us)) shown.push(A.us);
+    const max = Math.max(1, ...ranking.map(c => c.named));
+    const panel = el("div", "panel");
+    panel.append(el("p", "cell-note", `Companies named in the ${A.answers} answers that came back. ` +
+      "Name variants are merged."));
+    const list = el("ol", "rank");
+    for (const c of shown) {
+      const li = el("li", c.is_us ? "us" : null);
+      li.value = ranking.indexOf(c) + 1;
+      const top = el("div", "rank-top");
+      top.append(el("span", "rank-name", c.is_us ? `${c.name} (you)` : c.name),
+                 el("span", "rank-num", `named in ${c.named} of ${c.answers} answers`));
+      const bar = el("div", "bar"); const fill = el("div");
+      fill.style.width = (100 * c.named / max) + "%";
+      bar.append(fill);
+      li.append(top, bar);
+      const note = variantsNote(c);
+      if (note) li.append(el("div", "cell-note", note));
+      list.append(li);
+    }
+    panel.append(list);
+    sec.append(panel);
+  }
+
+  function buildCompetitor(sec) {
+    const A = getAnalysis();
+    if (!A) return noAnalysis(sec);
+    const t = A.top_competitor;
+    const panel = el("div", "panel");
+    if (!t) {
+      panel.append(el("p", null, "No other company was named in these answers."));
+      return sec.append(panel);
+    }
+    const head = el("div", "versus");
+    for (const [who, n, cls] of [[`${data.brand} (you)`, t.us_named, "us"], [t.name, t.named, "them"]]) {
+      const box = el("div", "tally " + cls);
+      box.append(el("div", "name", who), el("div", "num", `${n}/${t.answers}`),
+                 el("div", "cell-note", "answers named in"));
+      head.append(box);
+    }
+    panel.append(head);
+    if (A.we_beat_everyone)
+      panel.append(el("p", "verdict named", "You were named in more answers than any other company."));
+    panel.append(el("p", "verdict " + (t.biggest_gap ? "notnamed" : "named"),
+      t.biggest_gap ? `They beat you most on: ${t.biggest_gap.question}`
+                    : `${t.name} doesn't beat you on any question.`));
+
+    // One row per question; a pair of dots per platform (filled = named).
+    const wrap = el("div", "scroll-x");
+    const table = el("table", "vs");
+    const hr = el("tr"); hr.append(el("th", null, "Question"));
+    for (const p of A.platforms) hr.append(el("th", null, p));
+    const thead = el("thead"); thead.append(hr);
+    const tbody = el("tbody");
+    const dot = (n, total, cls, who) => {
+      const d = el("span", "dot " + cls + (n ? " on" : ""));
+      d.title = `${who}: named in ${n} of ${total}`;
+      d.setAttribute("aria-label", d.title);
+      return d;
+    };
+    for (const row of t.grid) {
+      const tr = el("tr");
+      tr.append(el("td", null, row.question));
+      for (const p of A.platforms) {
+        const c = row.platforms[p];
+        const td = el("td");
+        td.append(dot(c.us, c.answers, "us", "You"), dot(c.them, c.answers, "them", t.name));
+        tr.append(td);
+      }
+      tbody.append(tr);
+    }
+    table.append(thead, tbody);
+    wrap.append(table);
+    const legend = el("p", "cell-note legend");
+    legend.append(el("span", "dot us on"), " you   ", el("span", "dot them on"), ` ${t.name}   `,
+                  "(filled = named, empty = not named)");
+    panel.append(wrap, legend);
+    sec.append(panel);
+  }
+
+  function buildWhere(sec) {
+    const A = getAnalysis();
+    if (!A) return noAnalysis(sec);
+    const top5 = A.companies.slice(0, 5);
+    const panel = el("div", "panel");
+    if (!top5.length) {
+      panel.append(el("p", null, "No other company was named in these answers."));
+      return sec.append(panel);
+    }
+    const wrap = el("div", "scroll-x");
+    const table = el("table", "where");
+    const hr = el("tr"); hr.append(el("th", null, "Competitor"));
+    for (const p of A.platforms) hr.append(el("th", null, p));
+    hr.append(el("th", null, "Strongest on"));
+    const thead = el("thead"); thead.append(hr);
+    const tbody = el("tbody");
+    for (const c of top5) {
+      const tr = el("tr");
+      const name = el("td");
+      name.append(el("strong", null, c.name),
+                  el("div", "cell-note", `named in ${c.named} of ${c.answers} answers`));
+      tr.append(name);
+      for (const p of A.platforms) {
+        const v = c.per_platform[p] || { named: 0, answers: 0 };
+        tr.append(el("td", v.named ? null : "empty", `${v.named} of ${v.answers}`));
+      }
+      const sq = c.strongest_question;
+      const td = el("td");
+      if (sq) td.append(sq.question, el("div", "cell-note", `named in ${sq.named} of ${sq.answers}`));
+      else td.append("-");
+      tr.append(td);
+      tbody.append(tr);
+    }
+    table.append(thead, tbody);
+    wrap.append(table);
+    panel.append(wrap);
     sec.append(panel);
   }
 
@@ -624,7 +814,7 @@ TEMPLATE = r"""<!DOCTYPE html>
           const box = el("div", "answer");
           const label = !r || r.error ? "didn't answer"
                       : r.position ? `named you #${r.position}` : "not named";
-          box.append(el("h3", null, `${p} · ${label}`));
+          box.append(el("h3", null, `${p} Â· ${label}`));
           // Search label, for platforms that record it (Gemini).
           if (r && r.searches) {
             const s = r.searches;
