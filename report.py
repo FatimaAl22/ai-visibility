@@ -104,6 +104,21 @@ TEMPLATE = r"""<!DOCTYPE html>
   .tally .name { color: var(--muted); font-size: 13px; }
   .tally .num { font-size: 22px; font-weight: 700; }
 
+  /* Your fixes */
+  ol.fixes { list-style: none; margin: 0; padding: 0; counter-reset: fix; }
+  ol.fixes > li { counter-increment: fix; position: relative; margin: 0 0 12px; padding: 14px 16px 12px 52px;
+                  background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
+  ol.fixes > li::before { content: counter(fix); position: absolute; left: 16px; top: 13px; width: 24px; height: 24px;
+                          border-radius: 99px; background: var(--accent); color: #0b1220; font-weight: 700;
+                          font-size: 13px; line-height: 24px; text-align: center; }
+  .fix-title { font-weight: 700; margin: 0; }
+  .fix-sentence { margin: 4px 0 0; overflow-wrap: anywhere; }
+  .fix details { margin-top: 8px; }
+  .fix details > div { margin: 8px 0 2px; overflow-wrap: anywhere; }
+  .fix .quote { margin: 0 0 8px; padding: 8px 12px; border-left: 3px solid var(--line); }
+  .fix ul { margin: 0; padding-left: 18px; }
+  .fix .how { margin: 8px 0 2px; }
+
   /* Sites AI relied on */
   ol.rank.small li { margin-bottom: 8px; padding: 4px 10px; }
   .src-pages { margin: 10px 0 0; padding-left: 20px; }
@@ -261,6 +276,11 @@ TEMPLATE = r"""<!DOCTYPE html>
     .noanswer { color: #a16207; }
     section.block { padding-top: 18px; }
     section.coming-soon { display: none; }
+    /* Your fixes: both toggles open (beforeprint) and their labels kept as headings. */
+    .fix details summary { display: block !important; color: #111; font-weight: 600; cursor: default; }
+    ol.fixes > li { background: #fff; border-color: #ccc; break-inside: avoid; }
+    ol.fixes > li::before { color: #fff; background: #1d4ed8; }
+    .fix .quote { border-color: #ccc; }
     pre.md a { color: #1d4ed8; }
     section.block > h2 { break-after: avoid; }
     .score, .tally { break-inside: avoid; }
@@ -388,7 +408,7 @@ TEMPLATE = r"""<!DOCTYPE html>
   const builders = { score: buildScore, customer: buildCustomer, answers: buildAnswers,
                      recommends: buildRecommends, competitor: buildCompetitor, where: buildWhere,
                      readable: buildReadable, story: buildStory,
-                     sources: buildSources, linked: buildLinked };
+                     sources: buildSources, linked: buildLinked, fixes: buildFixes };
 
   const main = document.getElementById("sections");
   const track = document.getElementById("track");
@@ -1085,6 +1105,98 @@ TEMPLATE = r"""<!DOCTYPE html>
     if (noSrc) panel.append(el("p", "cell-note", `Answers with no sources at all: ${noSrc}.`));
     panel.append(el("p", "cell-note", sourcesNote()));
     sec.append(panel);
+  }
+
+  // ---------- Your fixes ----------
+  // Built from data.fixes (check.py analyze_fixes / --refixes), text only.
+  function buildFixes(sec) {
+    const panel = el("div", "panel");
+    sec.append(panel);
+    if (!Array.isArray(data.fixes)) {
+      panel.append(el("p", "soon", "No fixes for this check yet. Run: python check.py --refixes results/" +
+        (data.id || "<id>") + ".json"));
+      return;
+    }
+    if (!data.fixes.length) {
+      panel.append(el("p", "soon", "No fixes for this check: it doesn't have the data they need."));
+      return;
+    }
+    const list = el("ol", "fixes");
+    for (const f of data.fixes) {
+      const li = el("li", "fix");
+      li.append(el("p", "fix-title", f.title || ""), el("p", "fix-sentence", f.sentence || ""));
+      const why = el("details");
+      why.append(el("summary", null, "Why we say this"));
+      const body = el("div");
+      fixProof(f, body);
+      why.append(body);
+      const how = el("details");
+      how.append(el("summary", null, "How"), el("p", "how", f.how || ""));
+      li.append(why, how);
+      list.append(li);
+    }
+    panel.append(list);
+  }
+  function fixLink(url) {
+    const a = el("a", null, url);
+    a.href = url; a.target = "_blank"; a.rel = "noopener";
+    return a;
+  }
+  function fixCompanies(label, items, total) {
+    const p = el("p", null, label);
+    const ul = el("ul");
+    for (const c of items || [])
+      ul.append(el("li", null, `${c.name}: named in ${c.answers} of ${total} answer${total === 1 ? "" : "s"}`));
+    if (!ul.children.length) ul.append(el("li", null, "No other company was named."));
+    return [p, ul];
+  }
+  function fixProof(f, box) {
+    const p = f.proof || {};
+    if (f.type === "wrong") {
+      const pair = el("div", "differs");
+      const ai = el("div", "differs-side");
+      ai.append(el("div", "name", "What AI said"));
+      for (const q of p.ai || []) {
+        const b = el("div", "quote");
+        b.append(el("div", null, `“${q.quote || ""}”`),
+                 el("div", "cell-note", `${q.platform}, asked “${q.question}”`));
+        ai.append(b);
+      }
+      const site = el("div", "differs-side");
+      site.append(el("div", "name", "What your site says"), el("div", null, `“${p.site_quote || ""}”`));
+      if (p.page) site.append(fixLink(p.page));
+      if (p.site_quote_verified === false)
+        site.append(el("div", "cell-note", "These exact words weren't found on the page; check it."));
+      pair.append(ai, site);
+      box.append(pair, el("p", "cell-note",
+        "The site may describe a different offer, so check whether these are the same thing."));
+    } else if (f.type === "question") {
+      const n = (data.records || []).filter(r => r.question === f.question && !r.error).length;
+      box.append(...fixCompanies("AI named these companies instead:", p.named_instead, n));
+    } else if (f.type === "gap") {
+      const t = el("table", "vs");
+      const head = el("tr");
+      for (const h of ["Platform", f.competitor || "Them", `${data.brand} (you)`]) head.append(el("th", null, h));
+      t.append(head);
+      for (const [plat, v] of Object.entries(p.per_platform || {})) {
+        const tr = el("tr");
+        tr.append(el("td", null, plat), el("td", null, `${v.them} of ${v.answers}`),
+                  el("td", null, `${v.us} of ${v.answers}`));
+        t.append(tr);
+      }
+      box.append(t);
+    } else if (f.type === "site") {
+      const n = Object.values(p.platforms || {}).reduce((a, b) => a + b, 0);
+      box.append(el("p", null, `Cited in ${n} answer${n === 1 ? "" : "s"}: ` +
+        Object.entries(p.platforms || {}).map(([k, v]) => `${k} ${v}`).join(", ") + "."));
+      box.append(...fixCompanies("Those answers named:", p.companies_named, n));
+    } else if (f.type === "missing") {
+      const q = el("p", null, "Your site says it on ");
+      if (p.page) q.append(fixLink(p.page)); else q.append("your website");
+      box.append(q);
+    } else {
+      box.append(el("p", "cell-note", "No details saved for this fix."));
+    }
   }
 
   function buildReadable(sec) {
