@@ -471,12 +471,20 @@ Text from its website is included below, use it too.
 Reply with JSON only, no other text, in this shape:
 {{
   "name": "the company's official name",
-  "city": "the city where it is based, or null if you can't find it",
-  "country": "the country where it is based, or null if you can't find it",
+  "operating_locations": [
+    {{"city": "...", "country": "...", "source": "URL of the page that states it"}}
+  ],
+  "registered_addresses": [
+    {{"city": "...", "country": "...", "source": "URL of the page that states it"}}
+  ],
   "countries_served": ["countries it serves", "..."],
-  "location_source": "the URL of the one page that states the city, or null",
   "sources": ["URLs of the pages you used", "..."]
 }}
+- operating_locations: where the company actually works and serves its customers
+  (its main office, campus or team), main one first.
+- registered_addresses: any registered, legal, incorporation or mailing address
+  (for example a company registered in another country), if one is stated.
+- A place can be in only one of the two lists. Use [] when nothing is found.
 Only state what the sources support; use null or [] when unsure.
 
 Website text:
@@ -503,9 +511,18 @@ def detect_identity(website, site_text=""):
     def clean(v):
         return " ".join(v.split()) if isinstance(v, str) and v.strip() and v.strip().lower() != "null" else None
 
-    city, country = clean(d.get("city")), clean(d.get("country"))
-    location = ", ".join(p for p in (city, country) if p) or None
     served = [clean(c) for c in d.get("countries_served") or [] if clean(c)]
+    # Every location found, operating ones first, each with the page that states it.
+    locations = []
+    for kind, key in (("operating", "operating_locations"), ("registered", "registered_addresses")):
+        for item in d.get(key) or []:
+            if not isinstance(item, dict):
+                continue
+            loc = ", ".join(p for p in (clean(item.get("city")), clean(item.get("country"))) if p)
+            src = item.get("source")
+            src = clean_url(src) if isinstance(src, str) and src.startswith("http") else None
+            if loc and loc.lower() not in (x["location"].lower() for x in locations):
+                locations.append({"location": loc, "kind": kind, "source": src})
     # Sources: those the model listed plus the pages web search actually cited.
     sources = [s for s in d.get("sources") or [] if isinstance(s, str) and s.startswith("http")]
     for item in r.output:
@@ -514,11 +531,26 @@ def detect_identity(website, site_text=""):
                 if getattr(a, "type", "") == "url_citation" and a.url not in sources:
                     sources.append(a.url)
     sources = list(dict.fromkeys(re.sub(r"[?&]utm_source=openai$", "", s) for s in sources))
-    loc_src = d.get("location_source")
-    loc_src = clean_url(loc_src) if isinstance(loc_src, str) and loc_src.startswith("http") else None
-    return {"name": clean(d.get("name")), "location": location,
-            "location_source": loc_src if location else None,
+    return {"name": clean(d.get("name")), "locations": locations,
+            "location": None, "location_source": None,  # chosen by choose_location()
             "countries_served": served, "sources": sources}
+
+def choose_location(locations, website, site_text):
+    """Check every found location (confirm_location) and pick one:
+    a confirmed operating location first, then a confirmed registered address
+    (only when no operating location is found at all). Returns (chosen or None,
+    locations with "check" added). An unconfirmed location is never chosen."""
+    checked = [{**l, "check": confirm_location(l["location"], l.get("source"), website, site_text)}
+               for l in locations or []]
+    operating = [l for l in checked if l["kind"] == "operating"]
+    for l in operating:
+        if l["check"]["confirmed"]:
+            return l, checked
+    if not operating:
+        for l in checked:
+            if l["kind"] == "registered" and l["check"]["confirmed"]:
+                return l, checked
+    return None, checked
 
 def _site_pages(site_text):
     """Split fetch_site_text()'s text back into (page url, page text) pairs."""
@@ -707,14 +739,24 @@ def detect_company(website, on_progress=None):
     except Exception as e:
         warnings.append(f"Couldn't read the website: {e}")
     _notify(on_progress, STAGE_DETECTING)
-    detected = {"name": None, "location": None, "countries_served": [], "sources": []}
+    detected = {"name": None, "locations": [], "location": None, "countries_served": [],
+                "sources": []}
     try:
         detected = detect_identity(website, site[0] if site else "")
     except Exception as e:
         warnings.append(f"Detection failed: {type(e).__name__}: {e}")
-    detected["location_check"] = confirm_location(
-        detected.get("location"), detected.get("location_source"), website,
-        site[0] if site else "")
+    chosen, detected["locations"] = choose_location(detected.get("locations"), website,
+                                                    site[0] if site else "")
+    if chosen:
+        detected["location"], detected["location_source"] = chosen["location"], chosen["source"]
+        detected["location_check"] = chosen["check"]
+    else:
+        # Nothing confirmed: report the first one found (it is not used without a person).
+        first = (detected["locations"] or [None])[0]
+        detected["location"] = first["location"] if first else None
+        detected["location_source"] = first["source"] if first else None
+        detected["location_check"] = first["check"] if first else confirm_location(
+            None, None, website, "")
     return {"site": site, "detected": detected, "warnings": [scrub_secrets(w) for w in warnings]}
 
 class LocationUnconfirmed(Exception):
@@ -772,9 +814,15 @@ def prepare_check(website, name=None, location=None, company=None, on_progress=N
         location_page = check_loc.get("page") if location else None
     else:
         location = " ".join(location.split()) or None
-        location_source = ("detected" if location and location == detected["location"]
-                           and check_loc.get("confirmed") else "user" if location else None)
-        location_page = check_loc.get("page") if location_source == "detected" else None
+        # A location matching one that was found (and confirmed) keeps that page:
+        # e.g. picked on the web app's confirmation screen.
+        match = next((l for l in detected.get("locations") or []
+                      if location and l["location"].lower() == location.lower()
+                      and l["check"]["confirmed"]), None)
+        if not match and location and location == detected["location"] and check_loc.get("confirmed"):
+            match = {"check": check_loc}
+        location_source = "detected" if match else "user" if location else None
+        location_page = match["check"].get("page") if match else None
 
     # The brand counts as named if an answer lists the name or the domain stem
     # as a whole word. Very short stems would match too much.
@@ -2099,7 +2147,7 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
               workers=WORKERS, on_progress=None, *, openai_model=None,
               profile_only=False, prepared=None, check_id=None, deadline=DEADLINE,
               on_questions=None, on_answer=None, exclude=None, allow_fallback=True,
-              require_confirmed_location=False):
+              require_confirmed_location=False, company=None):
     """Run a whole check and return the results dictionary (also saved to
     results/<id>.json, whose path is in results["file"]).
 
@@ -2122,6 +2170,7 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
     exclude:      companies to leave out of the competitor analysis (default EXCLUDED_COMPETITORS).
     allow_fallback: False = raise QuestionsUnavailable instead of using questions.txt.
     require_confirmed_location: True = raise LocationUnconfirmed for an unconfirmed detected location.
+    company:      a detect_company() result to reuse (the site isn't read or detected again).
     """
     started = time.time()
     check_id = check_id or new_check_id(website or "")
@@ -2148,7 +2197,8 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
         _notify(on_progress, STAGE_CRAWL, 0, 1)
         crawl_thread.start()
 
-    prep = prepared or prepare_check(website, name, location, on_progress=on_progress,
+    prep = prepared or prepare_check(website, name, location, company=company,
+                                     on_progress=on_progress,
                                      allow_fallback=allow_fallback,
                                      require_confirmed_location=require_confirmed_location)
     questions = prep["questions"]
@@ -2539,6 +2589,10 @@ def main():
     print(f"Name:             {detected['name'] or '(not found)'}")
     chk = detected.get("location_check") or {}
     print(f"Based in:         {detected['location'] or '(not found)'}")
+    for l in detected.get("locations") or []:
+        print(f"  found: {l['location']} ({l['kind']}, "
+              f"{'confirmed' if l['check']['confirmed'] else 'not confirmed'}) "
+              f"from {l.get('source') or '(no page given)'}")
     if detected["location"]:
         print(f"Location source:  {detected.get('location_source') or '(none given)'}")
         print("Confirmed:        " + (

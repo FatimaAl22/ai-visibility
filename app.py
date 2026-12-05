@@ -68,7 +68,28 @@ def _set(check_id, **fields):
         _progress[check_id].update(fields)
 
 
-def _run(check_id, website, name, location, runs, workers, exclude):
+def _detect(check_id, website, name):
+    """Read the site and find the company, then wait for the person to confirm
+    (state "confirm"). The detect_company() result stays on the server."""
+    def on_progress(stage, done, total, platform, question):
+        _set(check_id, stage=stage)
+    try:
+        company = check.detect_company(website, on_progress)
+        site = company.get("site")
+        if not site or len((site[0] or "").strip()) < check.MIN_SITE_CHARS:
+            app.logger.warning("check %s stopped: the site couldn't be read", check_id)
+            _set(check_id, state="failed", message=NO_QUESTIONS)
+            return
+        _set(check_id, state="confirm", company=company)
+    except Exception as e:
+        app.logger.error("check %s failed: %s", check_id,
+                         check.scrub_secrets(f"{type(e).__name__}: {e}"))
+        _set(check_id, state="failed", message=FRIENDLY_FAILURE)
+    finally:
+        _slots.release()
+
+
+def _run(check_id, website, name, location, runs, workers, exclude, company=None):
     def on_progress(stage, done, total, platform, question):
         if stage == check.STAGE_CRAWL:  # runs alongside the other stages: its own line
             _set(check_id, site_check="done" if done else "running")
@@ -98,7 +119,8 @@ def _run(check_id, website, name, location, runs, workers, exclude):
                                   exclude=check.EXCLUDED_COMPETITORS + exclude,
                                   allow_fallback=False,  # never questions.txt here
                                   # an unconfirmed detected location stops the check
-                                  require_confirmed_location=True)
+                                  require_confirmed_location=True,
+                                  company=company)  # the site already read on confirmation
         s = results["summary"]
         # Only a check where every answer failed with an error counts as failed;
         # answers that timed out are just "Didn't answer" in the report.
@@ -244,6 +266,7 @@ PROGRESS = """<!DOCTYPE html>
       return setTimeout(poll, 2000);
     }
     if (s.state === "done") { location.href = "/report/" + encodeURIComponent(id); return; }
+    if (s.state === "confirm") { location.href = s.confirm_url; return; }
     if (s.state === "failed") return fail(s.message, s.retry_url);
     $("stage").textContent = s.stage_text;
     const pct = s.total ? Math.round(100 * s.done / s.total) : 0;
@@ -295,6 +318,64 @@ MESSAGE = """<!DOCTYPE html>
 <style>{{ style|safe }}</style></head>
 <body><div class="wrap"><h1>{{ title }}</h1>
 <div class="panel"><p>{{ text }}</p><a class="btn" href="/">Check a website</a></div></div></body></html>"""
+
+
+CONFIRM = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Is this right?</title><style>{{ style|safe }}
+  .found { font-size:18px; margin:0 0 18px; }
+  .choices { margin:0 0 18px; padding:0; list-style:none; }
+  .choices li { margin:0 0 8px; }
+  .choices label { font-weight:400; display:flex; gap:8px; align-items:flex-start; }
+  .choices a, .found a { color:var(--accent); overflow-wrap:anywhere; }
+  .tag { color:var(--muted); font-size:13px; }
+</style></head>
+<body><div class="wrap">
+  <h1>Is this right?</h1>
+  <p class="sub">{{ website }}</p>
+  <form class="panel" method="post" action="{{ url_for('confirm', check_id=check_id) }}">
+    {% if error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
+    {% if chosen %}
+      <p class="found">We found: <strong>{{ name }}</strong>, based in <strong>{{ chosen.location }}</strong>
+        {% if chosen.page %}(from <a href="{{ chosen.page }}" target="_blank" rel="noopener">{{ chosen.page }}</a>){% endif %}.
+        Is this right?</p>
+    {% else %}
+      <p class="found">We found: <strong>{{ name }}</strong>, but we couldn't confirm where it is based.
+        Please type its city and country.</p>
+    {% endif %}
+    {% if locations|length > 1 or (locations and not chosen) %}
+      <p class="muted">Locations we found:</p>
+      <ul class="choices">
+      {% for l in locations %}
+        <li><label><input type="radio" name="pick" value="{{ l.location }}"
+               {% if chosen and l.location == chosen.location %}checked{% endif %}>
+          <span>{{ l.location }}
+            <span class="tag">· {{ "where it operates" if l.kind == "operating" else "registered address" }}
+              · {{ "confirmed on its website" if l.check.confirmed else "not confirmed on its website" }}</span>
+            {% if l.source %}<br><a href="{{ l.source }}" target="_blank" rel="noopener">{{ l.source }}</a>{% endif %}
+          </span></label></li>
+      {% endfor %}
+      </ul>
+    {% endif %}
+    <div class="field">
+      <label for="name">Company name</label>
+      <input type="text" id="name" name="name" value="{{ name }}" maxlength="100">
+    </div>
+    <div class="field">
+      <label for="location">Based in (city, country)</label>
+      <input type="text" id="location" name="location" value="{{ chosen.location if chosen else '' }}"
+             placeholder="City, Country" maxlength="100" {% if not chosen %}autofocus{% endif %}>
+    </div>
+    <button type="submit">Looks right, start the check</button>
+  </form>
+</div>
+<script>
+  // Picking a location fills the box; the box is what is used.
+  for (const r of document.querySelectorAll('input[name="pick"]'))
+    r.addEventListener("change", () => { document.getElementById("location").value = r.value; });
+</script>
+</body></html>"""
 
 
 def home_page(error=None, status=200, **values):
@@ -351,12 +432,70 @@ def start():
         _progress[check_id] = {"state": "running", "stage": "starting", "done": 0, "total": 0,
                                "platform": None, "question": None, "website": website,
                                "name": name or None, "location": location or None,
-                               "started": time.time()}
-    runs = 1 if quick else check.RUNS_PER_QUESTION
-    workers = QUICK_WORKERS if quick else check.WORKERS
+                               "quick": quick, "exclude": exclude, "started": time.time()}
     try:
-        threading.Thread(target=_run, args=(check_id, website, name or None, location or None,
-                                            runs, workers, exclude),
+        if location:
+            # Location typed under More options: no confirmation screen.
+            runs = 1 if quick else check.RUNS_PER_QUESTION
+            workers = QUICK_WORKERS if quick else check.WORKERS
+            threading.Thread(target=_run, args=(check_id, website, name or None, location,
+                                                runs, workers, exclude),
+                             daemon=True, name=f"check-{check_id}").start()
+        else:
+            # Read the site and find the company first; the person confirms before the check.
+            threading.Thread(target=_detect, args=(check_id, website, name or None),
+                             daemon=True, name=f"detect-{check_id}").start()
+    except Exception:
+        _slots.release()
+        raise
+    return redirect(url_for("progress", check_id=check_id), 303)
+
+
+def _confirm_page(check_id, p, error=None, status=200, name=None):
+    det = (p.get("company") or {}).get("detected") or {}
+    locations = det.get("locations") or []
+    chosen = None
+    if det.get("location") and (det.get("location_check") or {}).get("confirmed"):
+        chosen = {"location": det["location"], "page": det["location_check"].get("page")}
+    name = name if name is not None else (p.get("name") or det.get("name")
+                                          or check.domain_stem(p["website"]).capitalize())
+    return render_template_string(CONFIRM, style=STYLE, check_id=check_id, website=p["website"],
+                                  name=name, chosen=chosen, locations=locations,
+                                  error=error), status
+
+
+@app.route("/confirm/<check_id>", methods=["GET", "POST"])
+def confirm(check_id):
+    """After the site is read: show what was found; the check starts only once confirmed."""
+    if not ID_RE.match(check_id):
+        abort(404)
+    with _lock:
+        p = dict(_progress.get(check_id) or {})
+    if not p:
+        abort(404)
+    if p["state"] != "confirm":
+        return redirect(url_for("progress", check_id=check_id))
+    if request.method == "GET":
+        return _confirm_page(check_id, p)
+
+    name = " ".join((request.form.get("name") or "").split())[:100]
+    location = " ".join((request.form.get("location") or "").split())[:100]
+    if not location:
+        return _confirm_page(check_id, p, "Please type the city and country.", 400, name=name)
+    if not _slots.acquire(blocking=False):
+        return _confirm_page(check_id, p, f"Busy: {MAX_RUNNING} checks are already running. "
+                             "Try again in a minute.", 503, name=name)
+    with _lock:
+        if _progress[check_id]["state"] != "confirm":  # confirmed twice
+            _slots.release()
+            return redirect(url_for("progress", check_id=check_id))
+        _progress[check_id].update(state="running", stage="starting", name=name or None,
+                                   location=location)
+    runs = 1 if p.get("quick") else check.RUNS_PER_QUESTION
+    workers = QUICK_WORKERS if p.get("quick") else check.WORKERS
+    try:
+        threading.Thread(target=_run, args=(check_id, p["website"], name or None, location,
+                                            runs, workers, p.get("exclude") or [], p["company"]),
                          daemon=True, name=f"check-{check_id}").start()
     except Exception:
         _slots.release()
@@ -382,7 +521,8 @@ def status(check_id):
     if not ID_RE.match(check_id):
         return jsonify({"error": "not found"}), 404
     with _lock:
-        p = json.loads(json.dumps(_progress.get(check_id) or {}))  # deep copy under the lock
+        p = json.loads(json.dumps({k: v for k, v in (_progress.get(check_id) or {}).items()
+                                   if k != "company"}))  # deep copy under the lock
     if not p:
         if os.path.exists(results_path(check_id)):
             return jsonify({"state": "done"})
@@ -390,6 +530,8 @@ def status(check_id):
     out = {k: p.get(k) for k in ("state", "stage", "done", "total", "platform", "question", "table",
                                  "site_check")}
     out["stage_text"] = STAGE_WORDS.get(p["stage"], "Working")
+    if p["state"] == "confirm":
+        out["confirm_url"] = url_for("confirm", check_id=check_id)
     if p["state"] == "failed":
         out["message"] = p.get("message") or FRIENDLY_FAILURE
         # "Try again" keeps what was typed; More options opens for a location problem.
