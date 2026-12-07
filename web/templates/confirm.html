@@ -20,6 +20,9 @@
       <p class="found">We found: <strong>{{ name }}</strong>, based in <strong>{{ chosen.location }}</strong>
         {% if chosen.page %}(from <a href="{{ chosen.page }}" target="_blank" rel="noopener">{{ chosen.page }}</a>){% endif %}.
         Is this right?</p>
+    {% elif detection_failed %}
+      <div class="error" role="alert">We couldn't reach the AI service to detect the company.
+        Type the location, or <a href="{{ retry }}">try again</a>.</div>
     {% else %}
       <p class="found">We found: <strong>{{ name }}</strong>, but we couldn't confirm where it is based.
         Please type its city and country.</p>

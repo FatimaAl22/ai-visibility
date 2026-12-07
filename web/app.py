@@ -76,6 +76,8 @@ def _detect(check_id, website, name):
         _set(check_id, stage=stage)
     try:
         company = profile.detect_company(website, on_progress)
+        for w in company.get("warnings") or []:  # same reasons the command line prints
+            app.logger.warning("check %s: %s", check_id, w)
         site = company.get("site")
         if not site or len((site[0] or "").strip()) < profile.MIN_SITE_CHARS:
             app.logger.warning("check %s stopped: the site couldn't be read", check_id)
@@ -230,9 +232,11 @@ def _confirm_page(check_id, p, error=None, status=200, name=None):
         chosen = {"location": det["location"], "page": det["location_check"].get("page")}
     name = name if name is not None else (p.get("name") or det.get("name")
                                           or util.domain_stem(p["website"]).capitalize())
+    detection_failed = bool((p.get("company") or {}).get("detection_failed"))
     return render_template("confirm.html", check_id=check_id, website=p["website"],
                                   name=name, chosen=chosen, locations=locations,
-                                  error=error), status
+                                  error=error, detection_failed=detection_failed,
+                                  retry=retry_url(p["website"], p.get("name"))), status
 
 
 @app.route("/confirm/<check_id>", methods=["GET", "POST"])

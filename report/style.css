@@ -272,3 +272,7 @@
     .bubble.user { break-inside: avoid; break-after: avoid; }
     * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   }
+  /* Failures: shown as failures, never as "not named". */
+  .missing-line { color: var(--warn); margin: 8px 0 0; }
+  .didnt-run { color: var(--warn); }
+  .no-answers:not(.tally), .tally.no-answers .num { color: var(--warn); font-style: italic; }

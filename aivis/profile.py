@@ -355,8 +355,10 @@ def generate_profile(website, brand, location=None, attempts=2, site=None):
 
 def detect_company(website, on_progress=None):
     """Read the website and detect the company's name and location.
-    Returns {"site": (text, pages) or None, "detected": {...}, "warnings": [...]}.
-    Never raises for a site or detection failure: it is listed in "warnings"."""
+    Returns {"site": (text, pages) or None, "detected": {...}, "warnings": [...],
+    "detection_failed": None or the reason}. Never raises for a site or detection
+    failure: it is listed in "warnings". "detection_failed" is set only when the
+    detection call itself failed (not when it ran and found nothing)."""
     website = normalize_website(website)
     warnings = []
     _notify(on_progress, STAGE_READING)
@@ -368,10 +370,12 @@ def detect_company(website, on_progress=None):
     _notify(on_progress, STAGE_DETECTING)
     detected = {"name": None, "locations": [], "location": None, "countries_served": [],
                 "sources": []}
+    detection_failed = None
     try:
         detected = detect_identity(website, site[0] if site else "")
     except Exception as e:
-        warnings.append(f"Detection failed: {type(e).__name__}: {e}")
+        detection_failed = scrub_secrets(f"{type(e).__name__}: {e}")
+        warnings.append(f"Detection failed: {detection_failed}")
     chosen, detected["locations"] = choose_location(detected.get("locations"), website,
                                                     site[0] if site else "")
     if chosen:
@@ -384,7 +388,8 @@ def detect_company(website, on_progress=None):
         detected["location_source"] = first["source"] if first else None
         detected["location_check"] = first["check"] if first else confirm_location(
             None, None, website, "")
-    return {"site": site, "detected": detected, "warnings": [scrub_secrets(w) for w in warnings]}
+    return {"site": site, "detected": detected, "warnings": [scrub_secrets(w) for w in warnings],
+            "detection_failed": detection_failed}
 
 class LocationUnconfirmed(Exception):
     """The detected location isn't backed by the website or a page on its domain."""

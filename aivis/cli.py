@@ -137,8 +137,9 @@ def print_fixes(fixes):
             named = p.get("named_instead") or p.get("companies_named") or []
             print(("   Named instead: " if f["type"] == "question" else "   Those answers named: ") +(", ".join(f"{c['name']} ({c['answers']})" for c in named) or "(none)"))
         elif f["type"] == "gap":
-            print("   " + ", ".join(f"{k}: them {v['them']} / you {v['us']} of {v['answers']}"
-                                    for k, v in p["per_platform"].items()))
+            print("   " + ", ".join([f"{k}: them {v['them']} / you {v['us']} of {v['answers']}"
+                                     for k, v in p["per_platform"].items()]
+                                    + [f"{k}: no answers" for k in p.get("no_answers") or []]))
         elif f["type"] == "missing":
             print(f"   On your site: {p.get('page')}")
         print(f"   How: {f['how']}")
@@ -175,7 +176,7 @@ def print_sources(s, top_n=10):
         print("No answer linked to your website.")
     print("\nAnswers with no sources:")
     for p, v in s["no_sources"].items():
-        print(f"     {p}: {v['no_sources']} of {v['answers']}")
+        print(f"     {p}: {v['no_sources']} of {v['answers']}" if v["answers"] else f"     {p}: no answers")
     if s.get("answers_with_redirect_sources"):
         print(f"({s['answers_with_redirect_sources']} answers gave only redirect addresses; "
               "their domains come from the titles.)")
@@ -348,10 +349,15 @@ def main():
     for w in company["warnings"]:
         print(f"*** {w}")
     detected = company["detected"]
+    failed = company.get("detection_failed")
+    nothing = "(detection didn't run)" if failed else "(not found)"
     print("\n=== DETECTED ===")
-    print(f"Name:             {detected['name'] or '(not found)'}")
+    if failed:
+        print(f"Detection didn't run: {failed}")
+        print("This is a failure, not \"nothing found\": the AI service couldn't be reached.")
+    print(f"Name:             {detected['name'] or nothing}")
     chk = detected.get("location_check") or {}
-    print(f"Based in:         {detected['location'] or '(not found)'}")
+    print(f"Based in:         {detected['location'] or nothing}")
     for l in detected.get("locations") or []:
         print(f"  found: {l['location']} ({l['kind']}, "
               f"{'confirmed' if l['check']['confirmed'] else 'not confirmed'}) "
@@ -362,7 +368,7 @@ def main():
             f"yes, \"{chk.get('city')}\" is on {chk.get('page')}" if chk.get("how") == "site_text"
             else f"yes, the source is on the company's own site" if chk.get("how") == "own_domain"
             else "NO"))
-    print(f"Countries served: {', '.join(detected['countries_served']) or '(not found)'}")
+    print(f"Countries served: {', '.join(detected['countries_served']) or nothing}")
     print("Sources:")
     for s in detected["sources"] or ["(none)"]:
         print(f"  {s}")
@@ -390,6 +396,10 @@ def main():
             raise SystemExit("No location typed. Run again and type the city and country.")
         if location.lower() == "none":
             location = ""
+    elif failed:
+        print("We couldn't reach the AI service to detect the company, so its location "
+              "is unknown. Type it, or run again.")
+        location = ask("Location (city, country), or Enter to leave it empty: ")  # "" = empty
     else:
         print("The location couldn't be found.")
         location = ask("Location (city, country), or Enter to leave it empty: ")  # "" = empty
@@ -449,6 +459,9 @@ def main():
             print(f"  {n}: runs [{', '.join(marks)}]")
 
     def runs_text(t):
+        if not t["answers"]:  # every answer failed: never "0 of 0"
+            return "no answers" + (f" ({t['timed_out']} didn't answer in time)" if t.get("timed_out")
+                                   else "") + (f" ({t['failed']} failed)" if t["failed"] else "")
         s = f"{t['named']} of {t['answers']}"
         if t.get("timed_out"):
             s += f" ({t['timed_out']} didn't answer in time)"
@@ -460,7 +473,15 @@ def main():
           + (f" ({summary['answers_failed']} failed)" if summary["answers_failed"] else ""))
     if summary["answers_timed_out"]:
         print(f"Didn't answer within {deadline}s: {summary['answers_timed_out']}")
-    print(f"Named in {summary['answers_named']} of {total} answers ({summary['percent_named']}%)")
+    missing = summary["answers_failed"] + summary["answers_timed_out"]
+    if missing:
+        print(f"{missing} of {total + missing} answers didn't come back "
+              f"({summary['answers_timed_out']} timed out, {summary['answers_failed']} errors). "
+              f"The score uses the {total} that did.")
+    if total:
+        print(f"Named in {summary['answers_named']} of {total} answers ({summary['percent_named']}%)")
+    else:
+        print("No answers came back, so there is no score.")
     print(f"Named first: {summary['named_first']} time(s)")
     print("Matched as: " + (", ".join(f"{s} x{n}" for s, n in summary["matched_as"].items())
                             or "(no matches)"))
@@ -470,7 +491,8 @@ def main():
             print(f"  \"{j['brand']}\" with {', '.join(j['with'])} | {j['platform']} run {j['run']}"
                   f" #{j['position']} | {j['question'][:60]}")
     print("Per platform: " + ", ".join(
-        f"{n} {p['named']}/{p['answers']} runs" for n, p in summary["per_platform"].items()))
+        f"{n} {p['named']}/{p['answers']} runs" if p["answers"] else f"{n} no answers"
+        for n, p in summary["per_platform"].items()))
     print("Per question:")
     for pq in summary["per_question"]:
         print(f"  {runs_text(pq)} - {pq['question']}")

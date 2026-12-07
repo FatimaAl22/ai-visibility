@@ -85,8 +85,10 @@ def test_fix_details(full_check):
         {"name": "CodeNest", "answers": 1}, {"name": "Data Forge", "answers": 1}]
     assert fixes["gap"]["title"] == "Close the gap with CodeNest"
     assert fixes["site"]["domain"] == "reviewhub.test"
-    assert fixes["missing"]["sentence"] == ("No AI answer mentions this: "
-                                            "Free career coaching for every graduate")
+    # The fixture has one timed-out answer: the sentence says only the others were read.
+    assert fixes["missing"]["sentence"] == ("No AI answer that came back mentions this: "
+                                            "Free career coaching for every graduate "
+                                            "(1 answer didn't come back.)")
 
 
 def test_fixes_skip_when_story_is_missing(full_check):

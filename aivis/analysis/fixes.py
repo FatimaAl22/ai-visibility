@@ -66,6 +66,17 @@ def _top_named(records, name_of, n=3, match_names=()):
         counts.update({x for x in (name_of(b) for b in _other_brands(r, match_names)) if x})
     return [{"name": k, "answers": v} for k, v in counts.most_common(n)]
 
+def _didnt_answer(data, question=None, platform=None):
+    """How many answers failed or timed out ("Didn't answer"), optionally for one
+    question and/or platform. They are never counted as "not named"."""
+    return sum(1 for r in data.get("records") or []
+               if r.get("error") is not None
+               and (question is None or r.get("question") == question)
+               and (platform is None or r.get("platform") == platform))
+
+def _answers_word(n):
+    return f"{n} answer{'' if n == 1 else 's'}"
+
 def _fix_wrong(data):
     st = _story_ok(data)
     items = (st or {}).get("differs_from_site") or []
@@ -86,22 +97,40 @@ def _fix_question(data):
         return None
     recs = [r for r in data.get("records") or []
             if r.get("question") == q["question"] and r.get("error") is None]
+    missing = _didnt_answer(data, question=q["question"])
+    if missing:  # say so: those answers are not "not named"
+        sentence = (f'None of the {_answers_word(q["answers"])} that came back for '
+                    f'"{q["question"]}" named you ({_answers_word(missing)} '
+                    "didn't come back).")
+    else:
+        sentence = f'None of the {q["answers"]} answers to "{q["question"]}" named you.'
     return {"question": q["question"],
-            "sentence": f'None of the {q["answers"]} answers to "{q["question"]}" named you.',
+            "sentence": sentence,
             "proof": {"named_instead": _top_named(recs, _company_namer(data),
-                                                  match_names=_match_names(data))}}
+                                                  match_names=_match_names(data)),
+                      "didnt_answer": missing}}
 
 def _fix_gap(data):
     t = (data.get("analysis") or {}).get("top_competitor") or {}
     if not t.get("name") or t.get("named", 0) < t.get("us_named", 0):
         return None
+    plats = t.get("per_platform") or {}
+    # A platform with no answers back proves nothing: it is listed apart, never as "0 of 0".
+    no_answers = [p for p, v in plats.items() if not v.get("answers")]
+    missing = _didnt_answer(data)
+    sentence = (f"AI named {t['name']} in {t['named']} of {t['answers']} answers, "
+                f"and you in {t['us_named']}.")
+    if missing:
+        sentence += (f" {_answers_word(missing)} didn't come back and "
+                     f"{'isn' if missing == 1 else 'aren'}'t counted.")
     return {"competitor": t["name"],
             "title": f"Close the gap with {t['name']}",
-            "sentence": f"AI named {t['name']} in {t['named']} of {t['answers']} answers, "
-                        f"and you in {t['us_named']}.",
+            "sentence": sentence,
             "proof": {"per_platform": {p: {"them": v.get("them", 0), "us": v.get("us", 0),
-                                           "answers": v.get("answers", 0)}
-                                       for p, v in (t.get("per_platform") or {}).items()}}}
+                                           "answers": v.get("answers", 0),
+                                           "didnt_answer": _didnt_answer(data, platform=p)}
+                                       for p, v in plats.items() if v.get("answers")},
+                      "no_answers": no_answers}}
 
 def _fix_site(data):
     s = data.get("sources_analysis") or {}
@@ -129,7 +158,13 @@ def _fix_missing(data):
     if not items:
         return None
     it = items[0]
-    return {"sentence": f"No AI answer mentions this: {it['text']}",
+    missing = _didnt_answer(data)
+    if missing:  # only the answers that came back were read
+        sentence = (f"No AI answer that came back mentions this: {it['text']} "
+                    f"({_answers_word(missing)} didn't come back.)")
+    else:
+        sentence = f"No AI answer mentions this: {it['text']}"
+    return {"sentence": sentence,
             "proof": {"page": it.get("page")}}
 
 _FIX_BUILDERS = {"wrong": (_fix_wrong, "Fix what AI gets wrong"),

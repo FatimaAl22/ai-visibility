@@ -14,9 +14,38 @@
   ])];
   for (const p of platforms) {
     if (!s.per_platform[p]) {
-      const ok = data.records.filter(r => r.platform === p && !r.error);
-      s.per_platform[p] = { named: ok.filter(r => r.position).length, answers: ok.length };
+      const all = data.records.filter(r => r.platform === p);
+      const ok = all.filter(r => !r.error);
+      const late = all.filter(r => r.timed_out).length;
+      s.per_platform[p] = { named: ok.filter(r => r.position).length, answers: ok.length,
+                            failed: all.length - ok.length - late, timed_out: late };
     }
+  }
+
+  // ---------- Failures are never shown as "not named" ----------
+  // Answers that failed or timed out ("didn't come back") don't count in any score.
+  // A count with no answers behind it shows "no answers", never "0/0" or "0%".
+  const answersBack = s.answers_succeeded || 0;
+  const answersMissing = (s.answers_failed || 0) + (s.answers_timed_out || 0);
+  function countText(n, total, sep) {
+    return total ? `${n}${sep || "/"}${total}` : "no answers";
+  }
+  function plural(n, word) { return `${n} ${word}${n === 1 ? "" : "s"}`; }
+  // "4 of 18 answers didn't come back (2 timed out, 2 errors). The score uses the 14 that did."
+  function missingLine() {
+    if (!answersMissing) return "";
+    const total = answersBack + answersMissing;
+    const parts = [];
+    if (s.answers_timed_out) parts.push(`${s.answers_timed_out} timed out`);
+    if (s.answers_failed) parts.push(plural(s.answers_failed, "error"));
+    return `${answersMissing} of ${plural(total, "answer")} didn't come back (${parts.join(", ")}). ` +
+      (answersBack ? `The score uses the ${answersBack} that did.` : "So there is no score.");
+  }
+  // A failed step: say it didn't run, and why (shortened).
+  function didntRun(reason) {
+    let r = String(reason || "unknown error").replace(/\s+/g, " ").trim();
+    if (r.length > 200) r = r.slice(0, 197) + "...";
+    return el("p", "soon didnt-run", `This part didn't run: ${r}`);
   }
 
   // ---------- Header ----------
@@ -217,14 +246,15 @@
     // Headline.
     ctx.font = font(500, 34);
     ctx.fillStyle = "#e6e8ec";
-    ctx.fillText(`AI named us in ${s.answers_named} of ${s.answers_succeeded} answers`, left, 300, colW);
+    ctx.fillText(answersBack ? `AI named us in ${s.answers_named} of ${s.answers_succeeded} answers`
+                             : "No AI answers came back", left, 300, colW);
 
     // One pill per platform.
     let x = left;
     ctx.font = font(600, 24);
     for (const name of platforms) {
       const p = s.per_platform[name];
-      const label = `${name} ${p.named}/${p.answers}`;
+      const label = `${name} ${countText(p.named, p.answers)}`;
       const w = ctx.measureText(label).width + 40;
       if (x + w > left + colW) break;
       roundRect(ctx, x, 345, w, 48, 24);
@@ -252,7 +282,7 @@
     ctx.textBaseline = "alphabetic";
     ctx.fillStyle = "#ffffff";
     ctx.font = font(800, 88);
-    ctx.fillText(Math.round(pct) + "%", cx, cy + 22);
+    ctx.fillText(answersBack ? Math.round(pct) + "%" : "–", cx, cy + 22);
     ctx.fillStyle = "#9aa1ad";
     ctx.font = font(500, 26);
     ctx.fillText("named us", cx, cy + 66);
@@ -347,17 +377,22 @@
     arc.setAttribute("stroke-dasharray", c);
     arc.setAttribute("stroke-dashoffset", c * (1 - pct / 100));
     if (pct === 0) arc.style.display = "none";
-    panel.querySelector(".pct").textContent = Math.round(pct) + "%";
-    panel.querySelector(".big").textContent =
-      `AI named you in ${s.answers_named} of ${s.answers_succeeded} answers`;
-    panel.querySelector(".small").textContent = `Named first in ${s.named_first} answer(s)` +
-      (s.answers_timed_out ? ` · ${s.answers_timed_out} didn't answer in time (not counted)` : "");
+    panel.querySelector(".pct").textContent = answersBack ? Math.round(pct) + "%" : "–";
+    panel.querySelector(".big").textContent = answersBack
+      ? `AI named you in ${s.answers_named} of ${s.answers_succeeded} answers`
+      : "No AI answers came back";
+    panel.querySelector(".small").textContent = answersBack
+      ? `Named first in ${s.named_first} answer(s)` : "";
+    if (answersMissing)
+      panel.querySelector(".small").after(el("p", "missing-line", missingLine()));
 
     const tallies = el("div", "tallies");
     for (const name of platforms) {
       const p = s.per_platform[name];
-      const box = el("div", "tally");
-      box.append(el("div", "name", name), el("div", "num", `${p.named}/${p.answers}`));
+      const box = el("div", "tally" + (p.answers ? "" : " no-answers"));
+      box.append(el("div", "name", name), el("div", "num", countText(p.named, p.answers)));
+      const gone = (p.failed || 0) + (p.timed_out || 0);
+      if (gone) box.append(el("div", "cell-note", `${gone} didn't come back`));
       tallies.append(box);
     }
     sec.append(panel, tallies);
@@ -407,11 +442,16 @@
   // ---------- Competitor sections (from data.analysis) ----------
   // A function, not a const: the section builders run before this point in the script.
   function getAnalysis() { return data.analysis && !data.analysis.error ? data.analysis : null; }
+  // Nothing came back: say so, never "no other company was named" or "0 of 0".
+  function noAnswersBack(sec, what) {
+    const p = el("div", "panel");
+    p.append(el("p", "missing-line", `No AI answers came back, so there is nothing to ${what}.`));
+    sec.append(p);
+  }
   function noAnalysis(sec) {
     const p = el("div", "panel");
-    p.append(el("p", "soon", data.analysis && data.analysis.error
-      ? "The competitor analysis couldn't be built for this check."
-      : "No competitor analysis for this check yet. Run: python check.py --reanalyze results/" +
+    p.append(data.analysis && data.analysis.error ? didntRun(data.analysis.error)
+      : el("p", "soon", "No competitor analysis for this check yet. Run: python check.py --reanalyze results/" +
         (data.id || "<id>") + ".json"));
     sec.append(p);
   }
@@ -423,6 +463,7 @@
   function buildRecommends(sec) {
     const A = getAnalysis();
     if (!A) return noAnalysis(sec);
+    if (!A.answers) return noAnswersBack(sec, "rank");
     const ranking = [...A.companies, A.us].sort((a, b) =>
       b.named - a.named || (a.best_position || 999) - (b.best_position || 999) || (a.is_us ? -1 : 1));
     const shown = ranking.slice(0, 10);
@@ -430,7 +471,12 @@
     const max = Math.max(1, ...ranking.map(c => c.named));
     const panel = el("div", "panel");
     panel.append(el("p", "cell-note", `Companies named in the ${A.answers} answers that came back. ` +
-      "Name variants are merged."));
+      "Name variants are merged." +
+      (answersMissing ? ` ${answersMissing} didn't come back and aren't counted.` : "")));
+    const g = A.grouping || {};
+    if (g.error)  // the name grouping step failed: say so, it isn't "no variants"
+      panel.append(el("p", "missing-line", "Name grouping didn't run, so names were only merged " +
+        `when spelled the same: ${String(g.error).slice(0, 200)}`));
     const list = el("ol", "rank");
     for (const c of shown) {
       const li = el("li", c.is_us ? "us" : null);
@@ -454,6 +500,7 @@
   function buildCompetitor(sec) {
     const A = getAnalysis();
     if (!A) return noAnalysis(sec);
+    if (!A.answers) return noAnswersBack(sec, "compare");
     const t = A.top_competitor;
     const panel = el("div", "panel");
     if (!t) {
@@ -489,6 +536,13 @@
     const tbody = el("tbody");
     const mark = (n, total, cls, who) => {
       const line = el("span", "vs-line");
+      if (!total) {  // every answer here failed: not "not named"
+        const label = `${who}: no answers came back`;
+        line.title = label;
+        line.setAttribute("aria-label", label);
+        line.append(el("span", "vs-count no-answers", "no answers"));
+        return line;
+      }
       const d = el("span", "dot " + cls + (n ? " on" : ""));
       const label = `${who}: named in ${n} of ${total} run${total === 1 ? "" : "s"}`;
       line.title = label;
@@ -502,7 +556,8 @@
       for (const p of A.platforms) {
         const c = row.platforms[p];
         const td = el("td", "vs-cell");
-        td.append(mark(c.us, c.answers, "us", "You"), mark(c.them, c.answers, "them", t.name));
+        if (!c.answers) td.append(mark(0, 0, "us", "Both"));
+        else td.append(mark(c.us, c.answers, "us", "You"), mark(c.them, c.answers, "them", t.name));
         tr.append(td);
       }
       tbody.append(tr);
@@ -511,7 +566,7 @@
     wrap.append(table);
     const legend = el("p", "cell-note legend");
     legend.append(el("span", "dot us on"), " you   ", el("span", "dot them on"), ` ${t.name}   `,
-                  "(filled = named, empty = not named)");
+                  "(filled = named, empty = not named; \"no answers\" = none came back)");
     const runs = A.runs_per_question;
     const note = el("p", "cell-note",
       "Each cell counts the runs (out of the number of runs per question) in which the company was named." +
@@ -530,6 +585,7 @@
   function buildWhere(sec) {
     const A = getAnalysis();
     if (!A) return noAnalysis(sec);
+    if (!A.answers) return noAnswersBack(sec, "compare");
     const top5 = A.companies.slice(0, 5);
     const panel = el("div", "panel");
     if (!top5.length) {
@@ -552,7 +608,8 @@
       tr.append(name);
       for (const p of A.platforms) {
         const v = c.per_platform[p] || { named: 0, answers: 0 };
-        tr.append(el("td", v.named ? null : "empty", `${v.named} of ${v.answers}`));
+        tr.append(el("td", v.named ? null : v.answers ? "empty" : "no-answers",
+                     countText(v.named, v.answers, " of ")));
       }
       const sq = c.strongest_question;
       const td = el("td");
@@ -573,12 +630,15 @@
     const st = data.story;
     const panel = el("div", "panel");
     if (!st || st.error) {
-      panel.append(el("p", "soon", st && st.error
-        ? "Your story couldn't be compared for this check."
-        : "No story comparison for this check yet. Run: python check.py --restory results/" +
+      panel.append(st && st.error ? didntRun(st.error)
+        : el("p", "soon", "No story comparison for this check yet. Run: python check.py --restory results/" +
           (data.id || "<id>") + ".json"));
       return sec.append(panel);
     }
+    // The story reads only the answers that came back: say so when some didn't.
+    if (answersMissing)
+      panel.append(el("p", "missing-line", `Based on the ${plural(answersBack, "answer")} that came back. ` +
+        `${answersMissing} didn't come back and ${answersMissing === 1 ? "isn't" : "aren't"} counted.`));
     if (st.status === "not_enough") {
       panel.append(el("p", null, "AI named you in too few answers to compare your story."));
       return sec.append(panel);
@@ -699,11 +759,11 @@
   }
   function getSources(sec) {
     const S = data.sources_analysis;
+    if (S && S.available && !S.answers) { noAnswersBack(sec, "look at"); return null; }
     if (S && S.available) return S;
     const p = el("div", "panel");
-    p.append(el("p", "soon", S && S.error
-      ? "The sources couldn't be analyzed for this check."
-      : "Run a new check to see the sites AI relied on."));
+    p.append(S && S.error ? didntRun(S.error)
+      : el("p", "soon", "Run a new check to see the sites AI relied on."));
     sec.append(p);
     return null;
   }
@@ -778,7 +838,7 @@
       panel.append(el("h3", null, "Pages of your site that were cited"), list);
     }
     const noSrc = Object.entries(S.no_sources || {})
-      .map(([p, v]) => `${p} ${v.no_sources} of ${v.answers}`).join(", ");
+      .map(([p, v]) => `${p} ${countText(v.no_sources, v.answers, " of ")}`).join(", ");
     if (noSrc) panel.append(el("p", "cell-note", `Answers with no sources at all: ${noSrc}.`));
     panel.append(el("p", "cell-note", sourcesNote()));
     sec.append(panel);
@@ -850,15 +910,27 @@
     } else if (f.type === "question") {
       const n = (data.records || []).filter(r => r.question === f.question && !r.error).length;
       box.append(...fixCompanies("AI named these companies instead:", p.named_instead, n));
+      const gone = (data.records || []).filter(r => r.question === f.question && r.error).length;
+      if (gone) box.append(el("p", "cell-note",
+        `${plural(gone, "answer")} to this question didn't come back and ${gone === 1 ? "isn't" : "aren't"} counted.`));
     } else if (f.type === "gap") {
       const t = el("table", "vs");
       const head = el("tr");
       for (const h of ["Platform", f.competitor || "Them", `${data.brand} (you)`]) head.append(el("th", null, h));
       t.append(head);
+      const none = [...(p.no_answers || [])];
       for (const [plat, v] of Object.entries(p.per_platform || {})) {
+        if (!v.answers) { if (!none.includes(plat)) none.push(plat); continue; }  // older fixes
         const tr = el("tr");
         tr.append(el("td", null, plat), el("td", null, `${v.them} of ${v.answers}`),
                   el("td", null, `${v.us} of ${v.answers}`));
+        t.append(tr);
+      }
+      for (const plat of none) {
+        const tr = el("tr");
+        const td = el("td", "no-answers", "no answers came back");
+        td.colSpan = 2;
+        tr.append(el("td", null, plat), td);
         t.append(tr);
       }
       box.append(t);
@@ -880,9 +952,8 @@
     const c = data.crawl;
     const panel = el("div", "panel");
     if (!c || c.error) {
-      panel.append(el("p", "soon", c && c.error
-        ? "The site check couldn't run for this check."
-        : "No site check for this check yet. Run: python check.py --recrawl results/" +
+      panel.append(c && c.error ? didntRun(c.error)
+        : el("p", "soon", "No site check for this check yet. Run: python check.py --recrawl results/" +
           (data.id || "<id>") + ".json"));
       return sec.append(panel);
     }
