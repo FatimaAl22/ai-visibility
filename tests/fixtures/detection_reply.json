@@ -1,0 +1,12 @@
+{
+  "name": "BrightPath Learning",
+  "operating_locations": [
+    {"city": "Springfield", "country": "Freedonia", "source": "https://brightpath.test/contact"},
+    {"city": "Middletown", "country": "United States", "source": "https://brightpath.test/contact"}
+  ],
+  "registered_addresses": [
+    {"city": "Middletown", "country": "United States", "source": "https://registry.test/brightpath"}
+  ],
+  "countries_served": ["Freedonia", "MENA", "freedonia", "Sylvania", "Global"],
+  "sources": ["https://brightpath.test/contact"]
+}

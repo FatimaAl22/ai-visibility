@@ -1,0 +1,96 @@
+{
+  "id": "20260101-120000-brightpath-abc123",
+  "website": "brightpath.test",
+  "brand": "BrightPath",
+  "date": "2026-01-01T12:00:00",
+  "models": {"OpenAI": "fake-openai-model", "Gemini": "fake-gemini-model"},
+  "questions": [
+    "Which coding bootcamp in Springfield should I join?",
+    "Where can I learn data science in Springfield?"
+  ],
+  "profile": {
+    "brand": "BrightPath",
+    "location": "Springfield, Freedonia",
+    "location_source": "detected",
+    "location_page": "https://brightpath.test/contact",
+    "match_names": ["brightpath"],
+    "countries_served": ["Freedonia"]
+  },
+  "exclude": [],
+  "records": [
+    {
+      "question": "Which coding bootcamp in Springfield should I join?",
+      "platform": "OpenAI", "run": 1,
+      "answer": "1. **BrightPath** - 12-week bootcamp in Springfield.\n2. CodeNest - evening classes.",
+      "brands": ["BrightPath", "CodeNest"],
+      "position": 1, "matched_as": "BrightPath",
+      "joint_entries": [], "other_brands": ["CodeNest"],
+      "error": null, "timed_out": false, "seconds": 3.1, "rate_limit_retries": 0,
+      "sources": [
+        {"url": "https://brightpath.test/courses", "title": "Courses", "domain": "brightpath.test", "url_known": true},
+        {"url": "https://reviewhub.test/bootcamps", "title": "Bootcamp reviews", "domain": "reviewhub.test", "url_known": true}
+      ]
+    },
+    {
+      "question": "Which coding bootcamp in Springfield should I join?",
+      "platform": "Gemini", "run": 1,
+      "answer": "CodeNest and Data Forge are popular choices in Springfield.",
+      "brands": ["CodeNest", "Data Forge"],
+      "position": null, "matched_as": null,
+      "joint_entries": [], "other_brands": ["CodeNest", "Data Forge"],
+      "error": null, "timed_out": false, "seconds": 4.2, "rate_limit_retries": 0, "retries": 0,
+      "sources": [
+        {"url": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc", "title": "reviewhub.test", "domain": "reviewhub.test", "url_known": false},
+        {"url": "https://listings.test/springfield", "title": "Springfield listings", "domain": "listings.test", "url_known": true}
+      ]
+    },
+    {
+      "question": "Where can I learn data science in Springfield?",
+      "platform": "OpenAI", "run": 1,
+      "answer": "Try CodeNest Academy or Data Forge. BrightPath costs $9,000 per course.",
+      "brands": ["CodeNest Academy", "Data Forge"],
+      "position": null, "matched_as": null,
+      "joint_entries": [], "other_brands": ["CodeNest Academy", "Data Forge"],
+      "error": null, "timed_out": false, "seconds": 2.7, "rate_limit_retries": 0,
+      "sources": [
+        {"url": "https://reviewhub.test/data-science", "title": "Data science schools", "domain": "reviewhub.test", "url_known": true}
+      ]
+    },
+    {
+      "question": "Where can I learn data science in Springfield?",
+      "platform": "Gemini", "run": 1,
+      "answer": null, "brands": [], "position": null, "matched_as": null,
+      "joint_entries": [], "other_brands": [],
+      "error": "timed out", "timed_out": true, "seconds": 45.0, "rate_limit_retries": 0, "retries": 0,
+      "sources": []
+    }
+  ],
+  "analysis": {
+    "grouping": {
+      "method": "model",
+      "model": "fake-openai-model",
+      "created_at": "2026-01-01T12:00:00",
+      "groups": {"CodeNest": ["CodeNest", "CodeNest Academy"], "Data Forge": ["Data Forge"]}
+    }
+  },
+  "story": {
+    "status": "ok",
+    "website_says": "BrightPath runs 12-week coding and data bootcamps in Springfield.",
+    "ai_says": "AI names BrightPath for coding, with a wrong price.",
+    "rating": "part",
+    "gets_right": [],
+    "leaves_out": [
+      {"text": "Free career coaching for every graduate", "page": "https://brightpath.test/about"}
+    ],
+    "differs_from_site": [
+      {"text": "The course price", "topic": "price",
+       "ai_says": "$9,000 per course", "site_quote": "$6,500 per course",
+       "page": "https://brightpath.test/pricing", "site_quote_verified": true,
+       "evidence": [{"platform": "OpenAI",
+                     "question": "Where can I learn data science in Springfield?",
+                     "quote": "BrightPath costs $9,000 per course."}]}
+    ],
+    "not_found_on_pages": [],
+    "pages": ["https://brightpath.test/", "https://brightpath.test/pricing"]
+  }
+}
