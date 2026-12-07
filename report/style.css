@@ -1,0 +1,274 @@
+  :root {
+    --bg: #0f1115; --panel: #181b22; --line: #2a2f3a;
+    --text: #e6e8ec; --muted: #9aa1ad;
+    --good: #4ade80; --bad: #f87171; --warn: #fbbf24; --accent: #60a5fa;
+    --nav-h: 56px;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 0 20px; }
+
+  /* Header */
+  header { padding-top: 32px; padding-bottom: 20px; display: flex; align-items: center; gap: 16px; }
+  .logo {
+    width: 56px; height: 56px; flex: none; border-radius: 50%;
+    background: var(--panel); border: 1px solid var(--line);
+    display: grid; place-items: center; overflow: hidden;
+  }
+  .logo img { width: 36px; height: 36px; object-fit: contain; }
+  .logo .letter { font-size: 24px; font-weight: 700; color: var(--accent); }
+  header h1 { margin: 0; font-size: 28px; }
+  header p { margin: 2px 0 0; color: var(--muted); }
+  #based { overflow-wrap: anywhere; }
+  .check-again { display: inline-block; margin-top: 4px; font-size: 14px; }
+  header a { color: var(--muted); }
+
+  /* Sticky navigation bar */
+  nav.toc {
+    position: sticky; top: 0; z-index: 10;
+    background: rgba(15, 17, 21, 0.94); backdrop-filter: blur(6px);
+    border-bottom: 1px solid var(--line);
+  }
+  nav.toc .wrap { display: flex; align-items: center; gap: 8px; height: var(--nav-h); }
+  nav.toc .label {
+    flex: none; color: var(--muted); font-size: 12px;
+    text-transform: uppercase; letter-spacing: .06em; margin-right: 4px;
+  }
+  .arrow {
+    flex: none; width: 30px; height: 30px; border-radius: 50%;
+    border: 1px solid var(--line); background: var(--panel); color: var(--text);
+    font-size: 16px; line-height: 1; cursor: pointer;
+  }
+  .arrow:hover:not(:disabled) { border-color: var(--accent); }
+  .arrow:disabled { opacity: .3; cursor: default; }
+  .track {
+    flex: 1; min-width: 0; display: flex; gap: 6px; overflow-x: auto;
+    scroll-behavior: smooth; scrollbar-width: none;
+  }
+  .track::-webkit-scrollbar { display: none; }
+  .track a {
+    flex: none; white-space: nowrap; padding: 6px 12px; border-radius: 999px;
+    color: var(--muted); text-decoration: none; font-size: 14px;
+    border: 1px solid transparent;
+  }
+  .track a:hover { color: var(--text); }
+  .track a.active { color: var(--text); background: var(--panel); border-color: var(--accent); }
+
+  /* Sections */
+  main { padding-bottom: 64px; }
+  section.block { scroll-margin-top: calc(var(--nav-h) + 16px); padding-top: 32px; }
+  section.block > h2 { font-size: 20px; margin: 0 0 12px; }
+  .panel {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 12px; padding: 20px;
+  }
+  .soon { color: var(--muted); margin: 0; }
+
+  /* Score */
+  .score { display: flex; align-items: center; gap: 28px; flex-wrap: wrap; }
+  .ring { position: relative; width: 140px; height: 140px; flex: none; }
+  .ring svg { transform: rotate(-90deg); }
+  .ring .pct { position: absolute; inset: 0; display: grid; place-items: center; font-size: 30px; font-weight: 700; }
+  .score .big { font-size: 20px; font-weight: 600; margin: 0; }
+  .score .small { color: var(--muted); margin: 6px 0 0; }
+  .tallies { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 16px; }
+  .panel.joint { margin-top: 16px; }
+  .panel.joint h3 { margin: 0 0 4px; font-size: 16px; }
+  .panel.joint ul { margin: 10px 0 0; padding-left: 20px; }
+  .panel.joint li { margin: 6px 0; overflow-wrap: anywhere; }
+  .panel.joint li .cell-note { display: inline; }
+  .tally { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 18px; min-width: 130px; }
+  .tally .name { color: var(--muted); font-size: 13px; }
+  .tally .num { font-size: 22px; font-weight: 700; }
+
+  /* Your fixes */
+  ol.fixes { list-style: none; margin: 0; padding: 0; counter-reset: fix; }
+  ol.fixes > li { counter-increment: fix; position: relative; margin: 0 0 12px; padding: 14px 16px 12px 52px;
+                  background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
+  ol.fixes > li::before { content: counter(fix); position: absolute; left: 16px; top: 13px; width: 24px; height: 24px;
+                          border-radius: 99px; background: var(--accent); color: #0b1220; font-weight: 700;
+                          font-size: 13px; line-height: 24px; text-align: center; }
+  .fix-title { font-weight: 700; margin: 0; }
+  .fix-sentence { margin: 4px 0 0; overflow-wrap: anywhere; }
+  .fix details { margin-top: 8px; }
+  .fix details > div { margin: 8px 0 2px; overflow-wrap: anywhere; }
+  .fix .quote { margin: 0 0 8px; padding: 8px 12px; border-left: 3px solid var(--line); }
+  .fix ul { margin: 0; padding-left: 18px; }
+  .fix .how { margin: 8px 0 2px; }
+
+  /* Sites AI relied on */
+  ol.rank.small li { margin-bottom: 8px; padding: 4px 10px; }
+  .src-pages { margin: 10px 0 0; padding-left: 20px; }
+  .src-pages li { margin: 0 0 6px; overflow-wrap: anywhere; }
+  .src-big { font-size: 22px; font-weight: 700; margin: 0 0 6px; }
+
+  /* Competitor sections */
+  .scroll-x { overflow-x: auto; }
+  ol.rank { margin: 12px 0 0; padding-left: 28px; }
+  ol.rank li { margin: 0 0 14px; padding: 6px 10px; border-radius: 8px; }
+  ol.rank li.us { background: rgba(96, 165, 250, .12); outline: 1px solid rgba(96, 165, 250, .5); }
+  .rank-top { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .rank-name { font-weight: 600; overflow-wrap: anywhere; }
+  .rank-num { color: var(--muted); font-size: 14px; }
+  .bar { height: 8px; border-radius: 99px; background: var(--bg); margin-top: 6px; overflow: hidden; }
+  .bar div { height: 100%; background: #6b7280; border-radius: 99px; }
+  li.us .bar div { background: var(--accent); }
+  .versus { display: flex; gap: 12px; flex-wrap: wrap; }
+  .tally.us { border-color: var(--accent); }
+  .tally.them { border-color: var(--warn); }
+  table.vs td, table.where td { border-top: 1px solid var(--line); }
+  table.vs td.vs-q { min-width: 220px; }
+  /* Each cell: one line per side, "● 2/3", stacked so columns stay narrow. */
+  .vs-line { display: flex; align-items: center; gap: 2px; white-space: nowrap; line-height: 1.6; }
+  .vs-count { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .gap-note { display: inline; font-weight: 400; }
+  .excluded { margin: 12px 0 0; }
+  @media (max-width: 600px) {
+    table.vs td.vs-q { min-width: 96px; font-size: 13px; overflow-wrap: anywhere; }
+    table.vs th, table.vs td { padding: 8px 3px; }
+    table.vs th { font-size: 12px; }
+    .vs-count { font-size: 11px; }
+    .dot { width: 10px; height: 10px; margin-right: 3px; }
+  }
+  .dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%;
+         margin-right: 5px; vertical-align: middle; border: 2px solid; }
+  .dot.us { border-color: var(--accent); }
+  .dot.them { border-color: var(--warn); }
+  .dot.us.on { background: var(--accent); }
+  .dot.them.on { background: var(--warn); }
+  .legend { margin-top: 10px; }
+
+  /* Your story */
+  .story-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+  .story-card { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .story-card .name { color: var(--muted); font-size: 13px; }
+  .story-card p { margin: 6px 0 0; }
+  .story-rating { font-size: 17px; font-weight: 600; margin: 16px 0 4px; }
+  .story-rating.full { color: var(--good); }
+  .story-rating.part { color: var(--warn); }
+  .story-rating.little { color: var(--bad); }
+  .story-list { margin-top: 16px; padding-left: 14px; border-left: 4px solid var(--line); }
+  .story-list.ok { border-color: var(--good); }
+  .story-list.warning { border-color: var(--warn); }
+  .story-list.problem { border-color: var(--bad); }
+  .story-list.grey { border-color: #6b7280; }
+  .story-list h3 { margin: 0 0 6px; font-size: 15px; }
+  .story-list.ok h3 { color: var(--good); }
+  .story-list.warning h3 { color: var(--warn); }
+  .story-list.problem h3 { color: var(--bad); }
+  .story-list.grey h3 { color: var(--muted); }
+  .story-list ul { margin: 0; padding-left: 18px; }
+  .story-list li { margin: 0 0 10px; overflow-wrap: anywhere; }
+  .story-list a { color: var(--muted); }
+  .story-pages { margin-top: 20px; padding-top: 12px; border-top: 1px solid var(--line); }
+  .story-pages h3 { margin: 0 0 6px; font-size: 14px; color: var(--muted); }
+  .story-pages ul { margin: 0; padding-left: 18px; font-size: 13px; }
+  .story-pages li { overflow-wrap: anywhere; }
+  .story-pages a { color: var(--muted); }
+  .story-meta { margin: 10px 0 0; }
+  .differs { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin: 8px 0 4px; }
+  .differs-side { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  .differs-side .name { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+  .differs-side a { font-size: 12px; overflow-wrap: anywhere; }
+  .mention { margin-top: 4px; }
+
+  /* Can AI read your site? */
+  .crawl-verdict { font-size: 18px; font-weight: 600; margin: 0 0 12px; display: flex; gap: 10px; align-items: center; }
+  ul.checklist { list-style: none; margin: 0; padding: 0; }
+  ul.checklist li { display: flex; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+  .mark { flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center;
+          font-size: 13px; font-weight: 700; color: #0b1220; }
+  .mark.ok { background: var(--good); }
+  .mark.warning { background: var(--warn); }
+  .mark.problem { background: var(--bad); }
+  .check-title { font-weight: 600; }
+  .evidence { overflow-wrap: anywhere; }
+  .crawl-note { margin: 12px 0 0; }
+
+  /* What a customer saw */
+  .chat { display: flex; flex-direction: column; gap: 12px; }
+  .bubble { padding: 12px 16px; border-radius: 14px; max-width: 85%; }
+  .bubble.user { align-self: flex-end; background: #1e3a5f; border-bottom-right-radius: 4px; }
+  .bubble.ai { align-self: flex-start; background: var(--bg); border: 1px solid var(--line); border-bottom-left-radius: 4px; }
+  .bubble .who { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .bubble pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 14px; }
+  .bubble.ai pre { max-height: 360px; overflow: auto; }
+  pre.md a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+  pre.md strong { font-weight: 700; }
+  .verdict { margin: 14px 0 0; font-weight: 600; }
+
+  /* Every answer table */
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 10px 8px; vertical-align: top; }
+  thead th { color: var(--muted); font-weight: 500; border-bottom: 1px solid var(--line); }
+  tr.q td { border-top: 1px solid var(--line); }
+  tr.q:first-child td { border-top: none; }
+  tr.more td { padding-top: 0; }
+  .named { color: var(--good); font-weight: 600; }
+  .notnamed { color: var(--bad); }
+  .noanswer { color: var(--warn); }
+  details summary { cursor: pointer; color: var(--accent); font-size: 13px; }
+  details .answer { margin: 10px 0 4px; padding: 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); }
+  details .answer h3 { margin: 0 0 6px; font-size: 13px; color: var(--muted); }
+  details .answer pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 14px; }
+  .empty { color: var(--muted); }
+  #answers .panel { overflow-x: auto; }  /* narrow screens: scroll the table, not the page */
+  .search-tag {
+    display: inline-block; margin: 0 0 8px; padding: 2px 8px; border-radius: 999px;
+    font-size: 12px; border: 1px solid var(--line);
+  }
+  .search-tag.on { color: var(--good); border-color: rgba(74, 222, 128, .4); }
+  .search-tag.off { color: var(--muted); }
+  .cell-note { font-size: 12px; font-weight: 400; color: var(--muted); margin-top: 2px; }
+  details .run { margin-top: 12px; }
+  details .run h4 { margin: 0 0 4px; font-size: 14px; }
+
+  /* Header buttons */
+  .actions { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+  .btn {
+    padding: 8px 14px; border-radius: 8px; cursor: pointer; font: inherit; font-size: 14px;
+    background: var(--panel); color: var(--text); border: 1px solid var(--line);
+  }
+  .btn:hover { border-color: var(--accent); }
+  a.btn { text-decoration: none; display: inline-block; }
+
+  /* Printing / "Download PDF" */
+  @media print {
+    @page { margin: 14mm; }
+    html { scroll-behavior: auto; }
+    body { background: #fff; color: #111; font-size: 12pt; }
+    .wrap { max-width: none; padding: 0; }
+    nav.toc, .actions, .home-link, details summary { display: none !important; }
+    header { padding-top: 0; }
+    header p, header a, .score .small, .tally .name, thead th,
+    .bubble .who, details .answer h3, .soon, .empty { color: #555; }
+    .logo, .panel, .tally, details .answer, .bubble.ai {
+      background: #fff; border-color: #ccc;
+    }
+    .bubble.user { background: #eef3fb; color: #111; }
+    .bubble.ai pre { max-height: none; overflow: visible; }
+    .ring circle:first-child { stroke: #e5e7eb; }
+    .named { color: #15803d; }
+    .notnamed { color: #b91c1c; }
+    .noanswer { color: #a16207; }
+    section.block { padding-top: 18px; }
+    section.coming-soon { display: none; }
+    /* Your fixes: both toggles open (beforeprint) and their labels kept as headings. */
+    .fix details summary { display: block !important; color: #111; font-weight: 600; cursor: default; }
+    ol.fixes > li { background: #fff; border-color: #ccc; break-inside: avoid; }
+    ol.fixes > li::before { color: #fff; background: #1d4ed8; }
+    .fix .quote { border-color: #ccc; }
+    pre.md a { color: #1d4ed8; }
+    section.block > h2 { break-after: avoid; }
+    .score, .tally { break-inside: avoid; }
+    /* Long answers flow across pages. Only keep each question row whole and
+       attached to the answer under it, and the customer's question with the reply. */
+    tr.q { break-inside: avoid; break-after: avoid; }
+    .bubble.user { break-inside: avoid; break-after: avoid; }
+    * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  }

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI visibility report</title>
+<style>
+__STYLE__</style>
+</head>
+<body>
+<header class="wrap">
+  <div class="logo" id="logo"></div>
+  <div>
+    <h1 id="brand"></h1>
+    <p id="date"></p>
+    <p id="based"></p>
+    __CHECK_AGAIN__
+  </div>
+  <div class="actions">
+    __HOME_LINK__
+    <button class="btn" id="btn-pdf" type="button">Download PDF</button>
+    <button class="btn" id="btn-img" type="button">Save score image</button>
+  </div>
+</header>
+
+<nav class="toc" aria-label="In this report">
+  <div class="wrap">
+    <span class="label">In this report</span>
+    <button class="arrow" id="nav-left" aria-label="Scroll left">&#8249;</button>
+    <div class="track" id="track"></div>
+    <button class="arrow" id="nav-right" aria-label="Scroll right">&#8250;</button>
+  </div>
+</nav>
+
+<main class="wrap" id="sections"></main>
+
+<script id="data" type="application/json">__DATA__</script>
+<script>
+__SCRIPT__</script>
+</body>
+</html>

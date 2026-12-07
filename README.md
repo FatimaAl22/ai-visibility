@@ -3,7 +3,7 @@
 Checks whether AI assistants mention your brand when people ask them for
 recommendations. `check.py` asks each question in `questions.txt` to OpenAI
 (and optionally Gemini), records which companies each answer names and where
-your brand appears, and saves everything to `results.json`. `report.py` turns
+your brand appears, and saves everything to `results.json`. `python -m report` turns
 that file into a single self-contained `report.html`. The report has a score
 ring, per-platform tallies, every answer, a PDF download and a shareable score
 image.
@@ -49,7 +49,7 @@ is only needed if you turn Gemini on (see below).
 3. Build the report from `results.json`:
 
    ```powershell
-   python report.py
+   python -m report
    ```
 
 4. Open `report.html` in a browser. Use **Download PDF** to print it and
