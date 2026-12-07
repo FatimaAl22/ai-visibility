@@ -1,7 +1,7 @@
 """4. Detection JSON: valid, repaired, repair failed."""
 import json
 
-import check
+from aivis import profile
 from conftest import load_fixture, openai_text
 
 REPLY = load_fixture("detection_reply.json")
@@ -14,7 +14,7 @@ def fenced(obj):
 
 def test_valid_reply_is_used_without_repair(fake_ai, results_dir):
     fake_ai.openai.responses.reply(openai_text(fenced(REPLY)))
-    d = check.detect_identity("brightpath.test", SITE)
+    d = profile.detect_identity("brightpath.test", SITE)
 
     assert len(fake_ai.openai.responses.calls) == 1
     assert fake_ai.openai.responses.calls[0]["tools"] == [{"type": "web_search"}]
@@ -29,7 +29,7 @@ def test_valid_reply_is_used_without_repair(fake_ai, results_dir):
 def test_broken_reply_is_repaired_and_saved(fake_ai, results_dir):
     broken = '{"name": "BrightPath Learning", "countries_served": ["Freedonia", "Sylv'
     fake_ai.openai.responses.reply(openai_text(broken), openai_text(json.dumps(REPLY)))
-    d = check.detect_identity("brightpath.test", SITE)
+    d = profile.detect_identity("brightpath.test", SITE)
 
     detect_call, repair_call = fake_ai.openai.responses.calls
     assert "tools" not in repair_call
@@ -43,9 +43,9 @@ def test_broken_reply_is_repaired_and_saved(fake_ai, results_dir):
 
 
 def test_failed_repair_means_detection_failed(fake_ai, monkeypatch):
-    monkeypatch.setattr(check, "fetch_site_text", lambda website: (SITE, ["https://brightpath.test/"]))
+    monkeypatch.setattr(profile, "fetch_site_text", lambda website: (SITE, ["https://brightpath.test/"]))
     fake_ai.openai.responses.reply(openai_text('{"name": "Bright'), openai_text('{"name": still broken}'))
-    company = check.detect_company("brightpath.test")
+    company = profile.detect_company("brightpath.test")
 
     assert len(fake_ai.openai.responses.calls) == 2
     assert company["detected"]["name"] is None
@@ -53,9 +53,9 @@ def test_failed_repair_means_detection_failed(fake_ai, monkeypatch):
 
 
 def test_detect_company_picks_the_confirmed_location(fake_ai, monkeypatch):
-    monkeypatch.setattr(check, "fetch_site_text", lambda website: (SITE, ["https://brightpath.test/"]))
+    monkeypatch.setattr(profile, "fetch_site_text", lambda website: (SITE, ["https://brightpath.test/"]))
     fake_ai.openai.responses.reply(openai_text(json.dumps(REPLY)))
-    company = check.detect_company("https://www.brightpath.test/")
+    company = profile.detect_company("https://www.brightpath.test/")
 
     det = company["detected"]
     assert det["location"] == "Springfield, Freedonia"

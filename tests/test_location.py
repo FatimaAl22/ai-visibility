@@ -1,5 +1,5 @@
 """3. Location: merge, choose, confirm, and the countries served."""
-from check import choose_location, clean_countries, confirm_location, merge_locations
+from aivis.profile import choose_location, clean_countries, confirm_location, merge_locations
 
 from conftest import load_fixture
 

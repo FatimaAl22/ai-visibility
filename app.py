@@ -1,4 +1,4 @@
-"""A small local web app around check.run_check.
+"""A small local web app around aivis.pipeline.run_check.
 
 Run:  python app.py   then open http://127.0.0.1:5000
 It listens on this computer only (127.0.0.1). API keys stay in .env on the
@@ -12,7 +12,7 @@ import time
 
 from flask import Flask, abort, jsonify, redirect, render_template_string, request, url_for
 
-import check
+from aivis import config, pipeline, profile, storage, util
 from report import build_report
 
 MAX_RUNNING = 2              # checks running at the same time
@@ -33,15 +33,15 @@ HOST_RE = re.compile(r"^(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a
 
 STAGE_WORDS = {
     "starting": "Starting",
-    check.STAGE_CRAWL: "Checking your site",
-    check.STAGE_READING: "Reading the website",
-    check.STAGE_DETECTING: "Finding the company",
-    check.STAGE_QUESTIONS: "Writing questions",
-    check.STAGE_ASKING: "Asking the AI platforms",
-    check.STAGE_ANSWER: "Asking the AI platforms",
-    check.STAGE_ANALYZING: "Comparing competitors",
-    check.STAGE_STORY: "Comparing your story",
-    check.STAGE_SAVING: "Saving the results",
+    util.STAGE_CRAWL: "Checking your site",
+    util.STAGE_READING: "Reading the website",
+    util.STAGE_DETECTING: "Finding the company",
+    util.STAGE_QUESTIONS: "Writing questions",
+    util.STAGE_ASKING: "Asking the AI platforms",
+    util.STAGE_ANSWER: "Asking the AI platforms",
+    util.STAGE_ANALYZING: "Comparing competitors",
+    util.STAGE_STORY: "Comparing your story",
+    util.STAGE_SAVING: "Saving the results",
 }
 
 FRIENDLY_FAILURE = "Something went wrong while running the check. Please try again in a minute."
@@ -53,12 +53,12 @@ NO_QUESTIONS = ("We couldn't read enough of this website to write questions. "
 
 def valid_website(raw):
     """The normalised host name, or None if it doesn't look like a website."""
-    host = check.normalize_website(raw or "")
+    host = util.normalize_website(raw or "")
     return host if HOST_RE.match(host) else None
 
 
 def results_path(check_id):
-    return os.path.join(check.RESULTS_DIR, f"{check_id}.json")
+    return os.path.join(config.RESULTS_DIR, f"{check_id}.json")
 
 
 # ---------- Background checks ----------
@@ -74,16 +74,16 @@ def _detect(check_id, website, name):
     def on_progress(stage, done, total, platform, question):
         _set(check_id, stage=stage)
     try:
-        company = check.detect_company(website, on_progress)
+        company = profile.detect_company(website, on_progress)
         site = company.get("site")
-        if not site or len((site[0] or "").strip()) < check.MIN_SITE_CHARS:
+        if not site or len((site[0] or "").strip()) < profile.MIN_SITE_CHARS:
             app.logger.warning("check %s stopped: the site couldn't be read", check_id)
             _set(check_id, state="failed", message=NO_QUESTIONS)
             return
         _set(check_id, state="confirm", company=company)
     except Exception as e:
         app.logger.error("check %s failed: %s", check_id,
-                         check.scrub_secrets(f"{type(e).__name__}: {e}"))
+                         util.scrub_secrets(f"{type(e).__name__}: {e}"))
         _set(check_id, state="failed", message=FRIENDLY_FAILURE)
     finally:
         _slots.release()
@@ -91,7 +91,7 @@ def _detect(check_id, website, name):
 
 def _run(check_id, website, name, location, runs, workers, exclude, company=None):
     def on_progress(stage, done, total, platform, question):
-        if stage == check.STAGE_CRAWL:  # runs alongside the other stages: its own line
+        if stage == util.STAGE_CRAWL:  # runs alongside the other stages: its own line
             _set(check_id, site_check="done" if done else "running")
             return
         _set(check_id, stage=stage, done=done, total=total,
@@ -110,17 +110,17 @@ def _run(check_id, website, name, location, runs, workers, exclude, company=None
             if t and record["question"] in t["questions"] and record["platform"] in t["platforms"]:
                 cell = t["cells"][t["questions"].index(record["question"])][
                     t["platforms"].index(record["platform"])]
-                cell[record["run"] - 1] = check.answer_label(record)
+                cell[record["run"] - 1] = pipeline.answer_label(record)
 
     try:
-        results = check.run_check(website, name=name, location=location, runs=runs,
-                                  workers=workers, on_progress=on_progress, check_id=check_id,
-                                  on_questions=on_questions, on_answer=on_answer,
-                                  exclude=check.EXCLUDED_COMPETITORS + exclude,
-                                  allow_fallback=False,  # never questions.txt here
-                                  # an unconfirmed detected location stops the check
-                                  require_confirmed_location=True,
-                                  company=company)  # the site already read on confirmation
+        results = pipeline.run_check(website, name=name, location=location, runs=runs,
+                                     workers=workers, on_progress=on_progress, check_id=check_id,
+                                     on_questions=on_questions, on_answer=on_answer,
+                                     exclude=config.EXCLUDED_COMPETITORS + exclude,
+                                     allow_fallback=False,  # never questions.txt here
+                                     # an unconfirmed detected location stops the check
+                                     require_confirmed_location=True,
+                                     company=company)  # the site already read on confirmation
         s = results["summary"]
         # Only a check where every answer failed with an error counts as failed;
         # answers that timed out are just "Didn't answer" in the report.
@@ -129,17 +129,17 @@ def _run(check_id, website, name, location, runs, workers, exclude, company=None
                  message="None of the AI platforms answered. Please try again in a minute.")
         else:
             _set(check_id, state="done")
-    except check.LocationUnconfirmed as e:
+    except profile.LocationUnconfirmed as e:
         app.logger.warning("check %s stopped: %s", check_id, e)
         _set(check_id, state="failed", message=NO_LOCATION, retry_options=True)
-    except check.QuestionsUnavailable as e:
+    except profile.QuestionsUnavailable as e:
         app.logger.warning("check %s stopped: %s", check_id, e)
         _set(check_id, state="failed", message=NO_QUESTIONS)
     except Exception as e:
         # Only the error type goes to the log (message scrubbed of keys);
         # the page gets a friendly sentence.
         app.logger.error("check %s failed: %s", check_id,
-                         check.scrub_secrets(f"{type(e).__name__}: {e}"))
+                         util.scrub_secrets(f"{type(e).__name__}: {e}"))
         _set(check_id, state="failed", message=FRIENDLY_FAILURE)
     finally:
         _slots.release()
@@ -427,7 +427,7 @@ def start():
         return home_page(f"Busy: {MAX_RUNNING} checks are already running. "
                          "Try again in a minute.", 503, **form)
 
-    check_id = check.new_check_id(website)
+    check_id = storage.new_check_id(website)
     with _lock:
         _progress[check_id] = {"state": "running", "stage": "starting", "done": 0, "total": 0,
                                "platform": None, "question": None, "website": website,
@@ -436,8 +436,8 @@ def start():
     try:
         if location:
             # Location typed under More options: no confirmation screen.
-            runs = 1 if quick else check.RUNS_PER_QUESTION
-            workers = QUICK_WORKERS if quick else check.WORKERS
+            runs = 1 if quick else config.RUNS_PER_QUESTION
+            workers = QUICK_WORKERS if quick else config.WORKERS
             threading.Thread(target=_run, args=(check_id, website, name or None, location,
                                                 runs, workers, exclude),
                              daemon=True, name=f"check-{check_id}").start()
@@ -458,7 +458,7 @@ def _confirm_page(check_id, p, error=None, status=200, name=None):
     if det.get("location") and (det.get("location_check") or {}).get("confirmed"):
         chosen = {"location": det["location"], "page": det["location_check"].get("page")}
     name = name if name is not None else (p.get("name") or det.get("name")
-                                          or check.domain_stem(p["website"]).capitalize())
+                                          or util.domain_stem(p["website"]).capitalize())
     return render_template_string(CONFIRM, style=STYLE, check_id=check_id, website=p["website"],
                                   name=name, chosen=chosen, locations=locations,
                                   error=error), status
@@ -491,8 +491,8 @@ def confirm(check_id):
             return redirect(url_for("progress", check_id=check_id))
         _progress[check_id].update(state="running", stage="starting", name=name or None,
                                    location=location)
-    runs = 1 if p.get("quick") else check.RUNS_PER_QUESTION
-    workers = QUICK_WORKERS if p.get("quick") else check.WORKERS
+    runs = 1 if p.get("quick") else config.RUNS_PER_QUESTION
+    workers = QUICK_WORKERS if p.get("quick") else config.WORKERS
     try:
         threading.Thread(target=_run, args=(check_id, p["website"], name or None, location,
                                             runs, workers, p.get("exclude") or [], p["company"]),

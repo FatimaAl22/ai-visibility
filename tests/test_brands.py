@@ -1,5 +1,5 @@
 """2. Brand matching: whole words, joint mentions, position."""
-from check import find_brand, joint_partners, position_of
+from aivis.matching import find_brand, joint_partners, position_of
 
 
 def test_whole_word_match_ignores_case():

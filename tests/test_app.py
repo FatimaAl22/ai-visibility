@@ -8,7 +8,7 @@ import time
 import pytest
 
 import app as webapp
-import check
+from aivis import config, pipeline, profile
 from conftest import load_fixture
 
 SITE = load_fixture("site_brightpath.txt")
@@ -43,8 +43,8 @@ def client(monkeypatch):
             calls.append({"website": website, **kwargs})
         return {"summary": {"answers_succeeded": 1, "answers_timed_out": 0}}
 
-    monkeypatch.setattr(check, "detect_company", fake_company)
-    monkeypatch.setattr(check, "run_check", fake_run_check)
+    monkeypatch.setattr(profile, "detect_company", fake_company)
+    monkeypatch.setattr(pipeline, "run_check", fake_run_check)
     monkeypatch.setattr(webapp, "_progress", {})
     monkeypatch.setattr(webapp, "_slots", threading.BoundedSemaphore(webapp.MAX_RUNNING))
     webapp.app.config["TESTING"] = True
@@ -116,7 +116,7 @@ def test_confirming_starts_exactly_one_check(client):
     call = client.run_calls[0]
     assert call["website"] == "brightpath.test"
     assert call["name"] == "BrightPath" and call["location"] == "Springfield, Freedonia"
-    assert call["exclude"] == check.EXCLUDED_COMPETITORS + ["CodeNest", "Data Forge"]
+    assert call["exclude"] == config.EXCLUDED_COMPETITORS + ["CodeNest", "Data Forge"]
     assert call["allow_fallback"] is False and call["require_confirmed_location"] is True
     assert call["company"]["detected"]["name"] == "BrightPath Learning"  # reused, not detected again
 
@@ -138,7 +138,7 @@ def test_typed_location_skips_the_confirmation(client):
 
 
 def test_unreadable_site_stops_before_confirmation(client, monkeypatch):
-    monkeypatch.setattr(check, "detect_company",
+    monkeypatch.setattr(profile, "detect_company",
                         lambda website, on_progress=None: {"site": None, "detected": None,
                                                            "warnings": ["Couldn't read"]})
     check_id = start(client)

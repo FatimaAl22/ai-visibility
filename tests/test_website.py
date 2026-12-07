@@ -1,7 +1,7 @@
 """1. Website clean-up."""
 import pytest
 
-from check import domain_stem, normalize_website
+from aivis.util import domain_stem, normalize_website
 
 
 @pytest.mark.parametrize("raw, expected", [

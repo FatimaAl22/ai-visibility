@@ -1,0 +1,58 @@
+"""Settings: models, limits and the platform list.
+Importing this module loads .env (the API keys)."""
+import os
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+OPENAI_MODEL = "gpt-4o-mini"          # brand extraction, profile detection, question generation (cheap)
+OPENAI_ANSWER_MODEL = "gpt-6-luna"    # the OpenAI answers being checked; --openai-model overrides
+GEMINI_MODEL = "gemini-3.8-flash"
+ANTHROPIC_MODEL = "claude-haiku-5-5"
+USE_GEMINI = True      # set to False to leave Gemini out
+USE_ANTHROPIC = True   # set to False to leave Anthropic out
+RUNS_PER_QUESTION = 3  # AI answers vary, so ask each question this many times per platform
+GENERATE_QUESTIONS = True  # build questions from the brand's website; False = use questions.txt
+# Companies to leave out of the competitor analysis (e.g. a partner), matched
+# without regard to case against each company's name and its merged variants.
+# --exclude "Name" adds to this for one run (or one --reanalyze).
+EXCLUDED_COMPETITORS = []
+
+SITE_TIMEOUT = 15          # seconds per page
+SITE_MAX_PAGES = 3         # internal pages to read besides the homepage
+SITE_MAX_CHARS = 8000      # visible text sent to the model
+SITE_USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+# Internal links worth reading, in order of preference.
+SITE_PAGE_HINTS = ("about", "service", "course", "training", "corporate",
+                   "program", "solution", "bootcamp", "academy", "offer", "product")
+# Addresses never read: articles and listing pages say little about the company.
+SITE_SKIP_SEGMENTS = {"blog", "blogs", "news", "tag", "tags", "category", "categories",
+                      "author", "authors", "press", "article", "articles", "post", "posts",
+                      "event", "events", "feed", "page"}
+
+# Gemini 3 thinking depth: "low", "medium" (the model's default) or "high"
+# ("minimal" isn't supported by 3.8 Flash). The docs say "low" reduces
+# time-to-answer; these answers are short recommendation lists, so "low" is used.
+GEMINI_THINKING_LEVEL = "low"
+GEMINI_RETRIES = 3        # extra tries after a 503 or a timeout
+GEMINI_RETRY_WAIT = 10    # seconds between tries
+
+WORKERS = 6               # answer calls running at once; --workers overrides
+DEADLINE = 45             # seconds to wait for one answer (retries included); --deadline overrides.
+                          # A late answer is recorded as "Didn't answer" (timed out).
+RATE_LIMIT_RETRIES = 3    # extra tries after a 429 (rate limit), on any platform
+RATE_LIMIT_WAIT = 20      # seconds before the 1st retry; 2x, 3x for the next ones
+                          # (or the server's Retry-After, if it asks for longer)
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the project folder
+RESULTS_DIR = os.path.join(HERE, "results")   # one <id>.json per check
+
+def default_platforms():
+    """Platform keys used when none are given: OpenAI plus the USE_ flags."""
+    return ["openai"] + (["gemini"] if USE_GEMINI else []) + (["anthropic"] if USE_ANTHROPIC else [])
+
+CRAWL_TIMEOUT = 15        # seconds per request
+CRAWL_MAX_REQUESTS = 8    # requests in total, all to the entered website
+CRAWL_MAX_SECONDS = 60    # stop making new requests after this long
