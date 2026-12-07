@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-import app as webapp
+from web import app as webapp
 from aivis import config, pipeline, profile
 from conftest import load_fixture
 

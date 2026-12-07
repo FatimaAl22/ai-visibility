@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Is this right?</title><style>
+{% include "style.css" %}
+
+  .found { font-size:18px; margin:0 0 18px; }
+  .choices { margin:0 0 18px; padding:0; list-style:none; }
+  .choices li { margin:0 0 8px; }
+  .choices label { font-weight:400; display:flex; gap:8px; align-items:flex-start; }
+  .choices a, .found a { color:var(--accent); overflow-wrap:anywhere; }
+  .tag { color:var(--muted); font-size:13px; }
+</style></head>
+<body><div class="wrap">
+  <h1>Is this right?</h1>
+  <p class="sub">{{ website }}</p>
+  <form class="panel" method="post" action="{{ url_for('confirm', check_id=check_id) }}">
+    {% if error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
+    {% if chosen %}
+      <p class="found">We found: <strong>{{ name }}</strong>, based in <strong>{{ chosen.location }}</strong>
+        {% if chosen.page %}(from <a href="{{ chosen.page }}" target="_blank" rel="noopener">{{ chosen.page }}</a>){% endif %}.
+        Is this right?</p>
+    {% else %}
+      <p class="found">We found: <strong>{{ name }}</strong>, but we couldn't confirm where it is based.
+        Please type its city and country.</p>
+    {% endif %}
+    {% if locations|length > 1 or (locations and not chosen) %}
+      <p class="muted">Locations we found:</p>
+      <ul class="choices">
+      {% for l in locations %}
+        <li><label><input type="radio" name="pick" value="{{ l.location }}"
+               {% if chosen and l.location == chosen.location %}checked{% endif %}>
+          <span>{{ l.location }}
+            <span class="tag">· {{ "where it operates" if l.kind == "operating" else "registered address" }}
+              · {{ "confirmed on its website" if l.check.confirmed else "not confirmed on its website" }}</span>
+            {% if l.source %}<br><a href="{{ l.source }}" target="_blank" rel="noopener">{{ l.source }}</a>{% endif %}
+          </span></label></li>
+      {% endfor %}
+      </ul>
+    {% endif %}
+    <div class="field">
+      <label for="name">Company name</label>
+      <input type="text" id="name" name="name" value="{{ name }}" maxlength="100">
+    </div>
+    <div class="field">
+      <label for="location">Based in (city, country)</label>
+      <input type="text" id="location" name="location" value="{{ chosen.location if chosen else '' }}"
+             placeholder="City, Country" maxlength="100" {% if not chosen %}autofocus{% endif %}>
+    </div>
+    <button type="submit">Looks right, start the check</button>
+  </form>
+</div>
+<script>
+  // Picking a location fills the box; the box is what is used.
+  for (const r of document.querySelectorAll('input[name="pick"]'))
+    r.addEventListener("change", () => { document.getElementById("location").value = r.value; });
+</script>
+</body></html>

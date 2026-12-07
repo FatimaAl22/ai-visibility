@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI visibility check</title><style>
+{% include "style.css" %}
+</style></head>
+<body><div class="wrap">
+  <h1>AI visibility check</h1>
+  <p class="sub">See whether AI assistants recommend a company when customers ask.</p>
+  <form class="panel" method="post" action="{{ url_for('start') }}" novalidate>
+    {% if error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
+    <div class="field">
+      <label for="website">Website</label>
+      <input type="text" id="website" name="website" value="{{ website }}"
+             placeholder="example.com" autocomplete="url" autofocus>
+      <p class="hint">example.com, www.example.com or a full https:// address</p>
+    </div>
+    <details {% if name or location or exclude or options %}open{% endif %}>
+      <summary>More options</summary>
+      <div class="field">
+        <label for="name">Company name (optional)</label>
+        <input type="text" id="name" name="name" value="{{ name }}" maxlength="100">
+        <p class="hint">Leave empty to find it from the website.</p>
+      </div>
+      <div class="field">
+        <label for="location">Location (optional)</label>
+        <input type="text" id="location" name="location" value="{{ location }}"
+               placeholder="City, Country" maxlength="100">
+        <p class="hint">City, country. Leave empty to find it.</p>
+      </div>
+      <div class="field">
+        <label for="exclude">Companies to leave out of the comparison (separate with commas)</label>
+        <input type="text" id="exclude" name="exclude" value="{{ exclude }}" maxlength="500">
+        <p class="hint">Useful for partners or sister companies</p>
+      </div>
+    </details>
+    <label class="check"><input type="checkbox" name="quick" value="1" {% if quick %}checked{% endif %}>
+      Quick check (1 run per question)</label>
+    <button type="submit">Check</button>
+  </form>
+</div></body></html>
