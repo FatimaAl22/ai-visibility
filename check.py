@@ -477,7 +477,7 @@ Reply with JSON only, no other text, in this shape:
   "registered_addresses": [
     {{"city": "...", "country": "...", "source": "URL of the page that states it"}}
   ],
-  "countries_served": ["countries it serves", "..."],
+  "countries_served": ["country", "..."],
   "sources": ["URLs of the pages you used", "..."]
 }}
 - operating_locations: where the company actually works and serves its customers
@@ -485,10 +485,44 @@ Reply with JSON only, no other text, in this shape:
 - registered_addresses: any registered, legal, incorporation or mailing address
   (for example a company registered in another country), if one is stated.
 - A place can be in only one of the two lists. Use [] when nothing is found.
+- If you are not sure whether an address is a real office or only a registered or mailing
+  address, put it in registered_addresses.
+- countries_served: at most 8 countries, the main ones first; countries only (no regions
+  like 'MENA' or 'Global'); each country once.
 Only state what the sources support; use null or [] when unsure.
 
 Website text:
 {site_text}"""
+
+JSON_REPAIR_PROMPT = (
+    "The text below should be one json object, but it isn't valid JSON. Fix it into valid "
+    "JSON with exactly the same content and keys. Don't add, remove or change any values. "
+    "Reply with the json object only.")
+
+def _save_broken_reply(text):
+    """Keep a broken detection reply (secrets scrubbed) in results/ for inspection.
+    Returns the path, or None if it couldn't be written."""
+    try:
+        os.makedirs(RESULTS_DIR, exist_ok=True)
+        path = os.path.join(RESULTS_DIR,
+                            f"detect-broken-{datetime.now().strftime('%Y%m%d-%H%M%S')}.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(scrub_secrets(text or ""))
+        return path
+    except OSError as e:
+        log.info(f"  (couldn't save the broken reply: {type(e).__name__})")
+        return None
+
+def _repair_json(text):
+    """Ask OPENAI_MODEL (no tools, JSON mode) to turn a broken reply into valid JSON
+    with the same content. Raises ValueError if the repaired reply isn't valid either."""
+    r = openai_client.responses.create(
+        model=OPENAI_MODEL,
+        input=[{"role": "system", "content": JSON_REPAIR_PROMPT},
+               {"role": "user", "content": text}],
+        text={"format": {"type": "json_object"}},
+    )
+    return _json_from_text(r.output_text or "")
 
 def _json_from_text(text):
     """The JSON object in a reply, even if wrapped in ```json fences or prose."""
@@ -499,19 +533,28 @@ def _json_from_text(text):
 
 def detect_identity(website, site_text=""):
     """One OpenAI call with web search: official name, base city and country,
-    countries served, and the pages used. Uses the cheaper OPENAI_MODEL."""
+    countries served, and the pages used. Uses the cheaper OPENAI_MODEL.
+    A reply that isn't valid JSON is saved to results/detect-broken-<time>.txt and
+    repaired by one more call (_repair_json); if the repair isn't valid JSON either,
+    the error is raised. Other errors (timeouts, API errors) are raised at once."""
     r = openai_client.responses.create(
         model=OPENAI_MODEL,
         tools=[{"type": "web_search"}],
         input=IDENTITY_PROMPT.format(website=website,
                                      site_text=(site_text or "(could not be read)")[:SITE_MAX_CHARS]),
     )
-    d = _json_from_text(r.output_text)
+    try:
+        # ValueError covers json.JSONDecodeError and "the reply contained no JSON".
+        d = _json_from_text(r.output_text or "")
+    except ValueError:
+        log.info("  Detection reply wasn't valid JSON; repairing it")
+        _save_broken_reply(r.output_text)
+        d = _repair_json(r.output_text or "")  # raises: "Detection failed: ..." in detect_company
 
     def clean(v):
         return " ".join(v.split()) if isinstance(v, str) and v.strip() and v.strip().lower() != "null" else None
 
-    served = [clean(c) for c in d.get("countries_served") or [] if clean(c)]
+    served = clean_countries(d.get("countries_served"))
     # Every location found, operating ones first, each with the page that states it.
     locations = []
     for kind, key in (("operating", "operating_locations"), ("registered", "registered_addresses")):
@@ -521,8 +564,9 @@ def detect_identity(website, site_text=""):
             loc = ", ".join(p for p in (clean(item.get("city")), clean(item.get("country"))) if p)
             src = item.get("source")
             src = clean_url(src) if isinstance(src, str) and src.startswith("http") else None
-            if loc and loc.lower() not in (x["location"].lower() for x in locations):
+            if loc:
                 locations.append({"location": loc, "kind": kind, "source": src})
+    locations = merge_locations(locations)  # one entry per place (see merge_locations)
     # Sources: those the model listed plus the pages web search actually cited.
     sources = [s for s in d.get("sources") or [] if isinstance(s, str) and s.startswith("http")]
     for item in r.output:
@@ -535,13 +579,77 @@ def detect_identity(website, site_text=""):
             "location": None, "location_source": None,  # chosen by choose_location()
             "countries_served": served, "sources": sources}
 
+MAX_COUNTRIES_SERVED = 8
+# Entries containing one of these words are regions or groups, not single countries.
+NOT_COUNTRY_WORDS = ("region", "regions", "regional", "country", "countries", "global", "worldwide", "international",
+                     "middle east", "mena", "gcc", "emea", "apac", "continent", "world")
+# Whole entries that are regions (checked exactly, so "South Africa" is kept).
+NOT_COUNTRY_NAMES = {"africa", "asia", "europe", "oceania", "north america", "south america",
+                     "latin america", "the americas", "americas", "north africa",
+                     "sub-saharan africa", "east africa", "west africa", "southeast asia",
+                     "levant", "the levant", "gulf", "the gulf", "arab world", "eu",
+                     "european union", "asia pacific", "middle east and north africa"}
+
+def clean_countries(values):
+    """countries_served cleaned: single countries only, each once (ignoring capitals and
+    spaces), at most MAX_COUNTRIES_SERVED, in the model's order."""
+    out, seen = [], set()
+    for v in values or []:
+        if not isinstance(v, str):
+            continue
+        name = " ".join(v.split())
+        low = name.lower()
+        if not name or low == "null" or low in NOT_COUNTRY_NAMES:
+            continue
+        if any(re.search(rf"\b{re.escape(w)}\b", low) for w in NOT_COUNTRY_WORDS):
+            continue
+        key = re.sub(r"\s+", "", low)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(name)
+        if len(out) == MAX_COUNTRIES_SERVED:
+            break
+    return out
+
+def _place_key(location):
+    """City and country only: "Middletown, Delaware, United States" and
+    "middletown,  United States" -> ("middletown", "united states").
+    The state or region in between, capital letters and extra spaces are ignored."""
+    parts = [" ".join(p.split()).lower() for p in str(location or "").split(",")]
+    parts = [p for p in parts if p]
+    if not parts:
+        return None
+    return (parts[0], parts[-1] if len(parts) > 1 else "")
+
+def merge_locations(locations):
+    """One entry per place (compared by _place_key). A place found both as an
+    operating location and as a registered address is kept once, as a registered
+    address (the registered entry, with its page). Duplicates inside one list keep
+    the first. Order otherwise as given."""
+    registered = {_place_key(l["location"]) for l in locations or [] if l.get("kind") == "registered"}
+    out, seen = [], set()
+    for l in locations or []:
+        key = _place_key(l.get("location"))
+        if key is None:
+            continue
+        if l.get("kind") == "operating" and key in registered:
+            continue  # the same place is a registered address: keep that one only
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(l)
+    return out
+
 def choose_location(locations, website, site_text):
     """Check every found location (confirm_location) and pick one:
     a confirmed operating location first, then a confirmed registered address
-    (only when no operating location is found at all). Returns (chosen or None,
-    locations with "check" added). An unconfirmed location is never chosen."""
+    (only when no operating location is left). Duplicates are merged first
+    (merge_locations), so a place in both lists counts as registered only.
+    Returns (chosen or None, locations with "check" added). An unconfirmed
+    location is never chosen."""
     checked = [{**l, "check": confirm_location(l["location"], l.get("source"), website, site_text)}
-               for l in locations or []]
+               for l in merge_locations(locations)]
     operating = [l for l in checked if l["kind"] == "operating"]
     for l in operating:
         if l["check"]["confirmed"]:
