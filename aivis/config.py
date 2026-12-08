@@ -22,6 +22,16 @@ EXCLUDED_COMPETITORS = []
 SITE_TIMEOUT = 15          # seconds per page
 SITE_MAX_PAGES = 3         # internal pages to read besides the homepage
 SITE_MAX_CHARS = 8000      # visible text sent to the model
+# Picking the location (see profile.choose_location): mentions are counted in the
+# full text of every page read plus up to LOCATION_CITED_PAGES of the company's
+# own pages that detection cited. The most mentioned confirmed operating location
+# replaces the order found only with a lead of LOCATION_CLEAR_LEAD mentions or more.
+LOCATION_CITED_PAGES = 5
+LOCATION_CLEAR_LEAD = 2
+# Cited pages not counted: legal pages name countries for the law that applies
+# (copyright, export rules), not for where the company works.
+LOCATION_SKIP_PAGE_WORDS = ("terms", "privacy", "policy", "policies", "legal", "cookie",
+                            "cookies", "disclaimer", "gdpr", "imprint", "impressum")
 SITE_USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 # Internal links worth reading, in order of preference.

@@ -358,6 +358,8 @@ def main():
     print(f"Name:             {detected['name'] or nothing}")
     chk = detected.get("location_check") or {}
     print(f"Based in:         {detected['location'] or nothing}")
+    if detected.get("location_pick"):
+        print(f"                  {detected['location_pick']['reason']}")
     for l in detected.get("locations") or []:
         print(f"  found: {l['location']} ({l['kind']}, "
               f"{'confirmed' if l['check']['confirmed'] else 'not confirmed'}) "

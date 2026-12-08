@@ -3,13 +3,15 @@ OpenAI web search, checked against the website), and the questions to ask."""
 import json
 import os
 import re
+import time
 from datetime import datetime
+from urllib.parse import urlparse
 
 from aivis import config
 from aivis.config import GENERATE_QUESTIONS, HERE, OPENAI_MODEL, SITE_MAX_CHARS
 from aivis.matching import _word_pattern
 from aivis.providers import openai as openai_provider
-from aivis.site.fetch import fetch_site_text
+from aivis.site.fetch import _fetch_page, fetch_site_text
 from aivis.util import (STAGE_DETECTING, STAGE_QUESTIONS, STAGE_READING, _notify, clean_url,
                         domain_stem, log, normalize_website, scrub_secrets, url_domain,
                         with_time_limit)
@@ -189,24 +191,192 @@ def merge_locations(locations):
         out.append(l)
     return out
 
-def choose_location(locations, website, site_text):
-    """Check every found location (confirm_location) and pick one:
-    a confirmed operating location first, then a confirmed registered address
-    (only when no operating location is left). Duplicates are merged first
-    (merge_locations), so a place in both lists counts as registered only.
-    Returns (chosen or None, locations with "check" added). An unconfirmed
-    location is never chosen."""
-    checked = [{**l, "check": confirm_location(l["location"], l.get("source"), website, site_text)}
-               for l in merge_locations(locations)]
+# Countries that are often written in a short form. Every name in a group counts
+# as the same country. Short forms in capitals (UK, US, UAE...) are matched with
+# exactly those capitals, so the word "us" isn't counted as the United States.
+COUNTRY_NAMES = [
+    ("United States", "United States of America", "USA", "U.S.A.", "US", "U.S."),
+    ("United Kingdom", "UK", "U.K.", "Great Britain"),
+    ("United Arab Emirates", "UAE", "U.A.E."),
+    ("Saudi Arabia", "KSA"),
+]
+
+def _place_names(location):
+    """The names that count as a mention of a location: its city and its country
+    (with the country's usual short forms). The state or region in between is
+    ignored: "Middletown, Delaware, United States" -> Middletown or United States."""
+    parts = [" ".join(p.split()) for p in str(location or "").split(",")]
+    parts = [p for p in parts if p]
+    if not parts:
+        return []
+    names = [parts[0]]
+    if len(parts) > 1:
+        country = parts[-1]
+        group = next((g for g in COUNTRY_NAMES if country.lower() in (n.lower() for n in g)), None)
+        names += list(group) if group else [country]
+    return list(dict.fromkeys(names))
+
+def _site_body(site_text):
+    """The site text without the [page url] lines (a URL isn't a mention)."""
+    pages = _site_pages(site_text)
+    return "\n\n".join(t for _, t in pages) if pages else (site_text or "")
+
+def count_mentions(location, site_text):
+    """How often the location's city or country appears in the site text (whole
+    words; any capitals, except short forms in capitals like "UAE"). A dotted
+    short form also counts without its last dot ("U.S.A" for "U.S.A."). "US"
+    right after a word in capitals is a heading ("ABOUT US", "CONTACT US") and
+    isn't counted. Returns (count, position of the first mention or None)."""
+    names = sorted(_place_names(location), key=len, reverse=True)  # longest first
+    if not names:
+        return 0, None
+    alts = []
+    for n in names:
+        p = r"\s+".join(re.escape(w) for w in n.split())
+        short = n.replace(".", "").isupper() and len(n.replace(".", "")) <= 4
+        if short and n.endswith("."):
+            p += "?"  # the last dot is optional
+        alts.append(p if short else f"(?i:{p})")
+    pat = re.compile(r"(?<!\w)(?:" + "|".join(alts) + r")(?!\w)")
+    body = _site_body(site_text)
+    found = []
+    for m in pat.finditer(body):
+        if m.group() == "US":
+            before = re.search(r"(\w+)\W*$", body[max(0, m.start() - 40):m.start()])
+            if before and len(before.group(1)) > 1 and before.group(1).isupper():
+                continue  # "ABOUT US", "CONTACT US", "FOLLOW US"
+        found.append(m.start())
+    return len(found), (found[0] if found else None)
+
+def choose_location(locations, website, site_text, count_text=None):
+    """Check every found location (confirm_location) and pick one.
+    Among the confirmed operating locations, the one mentioned most in count_text
+    (count_mentions; default: site_text) is picked only with a clear lead: at least
+    LOCATION_CLEAR_LEAD mentions more than the next one. Otherwise, among the
+    locations not clearly behind the top one, the first one listed on the
+    company's own page that lists them (their cited source page, see
+    _listing_order) wins; if no page decides it, the order found is kept.
+    A confirmed registered
+    address is picked only when no operating location is left. Duplicates are
+    merged first (merge_locations), so a place in both lists counts as registered
+    only. An unconfirmed location is never chosen.
+    Returns (chosen or None, locations with "check", "mentions" and
+    "first_mention" added). The chosen one also has "decided_by" ("mentions",
+    "page_order" or "found_order"), "listed_on" (the page, for page_order) and
+    "contenders" (the locations that were compared when there was no clear lead)."""
+    count_text = site_text if count_text is None else count_text
+    checked = []
+    for l in merge_locations(locations):
+        count, first = count_mentions(l["location"], count_text)
+        checked.append({**l, "check": confirm_location(l["location"], l.get("source"), website, site_text),
+                        "mentions": count, "first_mention": first})
     operating = [l for l in checked if l["kind"] == "operating"]
-    for l in operating:
-        if l["check"]["confirmed"]:
-            return l, checked
+    confirmed = [l for l in operating if l["check"]["confirmed"]]
+    if confirmed:
+        ranked = sorted(confirmed, key=lambda l: -l["mentions"])  # stable: found order for ties
+        if len(ranked) == 1:
+            return {**ranked[0], "decided_by": "only_one"}, checked
+        if ranked[0]["mentions"] - ranked[1]["mentions"] >= config.LOCATION_CLEAR_LEAD:
+            return {**ranked[0], "decided_by": "mentions"}, checked
+        # No clear lead: compare the ones not clearly behind the top one (found order).
+        top = ranked[0]["mentions"]
+        contenders = [l for l in confirmed if top - l["mentions"] < config.LOCATION_CLEAR_LEAD]
+        names = [l["location"] for l in contenders]
+        listed_on, first = _listing_order(contenders, count_text)
+        if listed_on:
+            return {**first, "decided_by": "page_order", "listed_on": listed_on,
+                    "contenders": names}, checked
+        return {**contenders[0], "decided_by": "found_order", "contenders": names}, checked
     if not operating:
         for l in checked:
             if l["kind"] == "registered" and l["check"]["confirmed"]:
                 return l, checked
     return None, checked
+
+def _listing_order(contenders, count_text):
+    """The company's own page that lists the contenders, and the one listed first.
+    Pages looked at: each contender's cited source page (the page detection says
+    states it), if its text was read (it is in count_text, so it is on the
+    company's own site). A page that only happens to name the city isn't used. The page that names the most contenders (at least two)
+    is used, the first such page on a tie. On it, the contender whose city or
+    country appears first wins, unless two share that first spot (for example
+    the same country). Returns (page url, contender) or (None, None)."""
+    pages = _site_pages(count_text)
+    candidates = []
+    for l in contenders:
+        url = l.get("source")
+        if url and not any(_same_page(url, c) for c in candidates):
+            candidates.append(url)
+    best = None
+    for url in candidates:
+        text = next((t for u, t in pages if _same_page(u, url)), None)
+        if text is None:
+            continue
+        spots = [(count_mentions(l["location"], f"[{url}]\n{text}")[1], i)
+                 for i, l in enumerate(contenders)]
+        spots = sorted((pos, i) for pos, i in spots if pos is not None)
+        if len(spots) >= 2 and (best is None or len(spots) > len(best[1])):
+            page_url = next(u for u, _ in pages if _same_page(u, url))
+            best = (page_url, spots)
+    if not best or best[1][0][0] == best[1][1][0]:
+        return None, None  # no page lists two of them, or two share the first spot
+    return best[0], contenders[best[1][0][1]]
+
+def _page_name(url):
+    """ "https://zaka.ai/contact-us/" -> "the contact page (https://zaka.ai/contact-us/)"."""
+    words = [w for w in re.split(r"[-_]+", urlparse(url).path.strip("/").split("/")[-1].lower())
+             if w and w not in ("us", "page")]
+    return f"the {' '.join(words) or 'home'} page ({url})"
+
+def _and(names):
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+def _times(n):
+    return "once" if n == 1 else f"{n} times"
+
+def _place_label(location):
+    """ "Beirut, Lebanon" -> "Beirut/Lebanon" (the state or region left out)."""
+    parts = [" ".join(p.split()) for p in str(location or "").split(",") if p.strip()]
+    return "/".join(parts[:1] + parts[-1:]) if len(parts) > 1 else (parts[0] if parts else "")
+
+def pick_reason(chosen, checked, pages_counted=None):
+    """Why choose_location picked this location, saved with the check and shown
+    to the person. Returns None when nothing was picked, else
+    {"location", "reason", "mentions": [{"location", "count"}, ...],
+     "pages_counted": [urls whose text was counted]} with the counts of the
+    confirmed operating locations (the picked one first, then most first)."""
+    if not chosen:
+        return None
+    pages_counted = list(pages_counted or [])
+    if chosen["kind"] != "operating":
+        return {"location": chosen["location"], "mentions": [], "pages_counted": pages_counted,
+                "reason": "Picked because it's the only confirmed address we found "
+                          "(a registered address); we found no place where the company operates."}
+    rivals = [l for l in checked if l["kind"] == "operating" and l["check"]["confirmed"]]
+    rivals = ([l for l in rivals if l["location"] == chosen["location"]][:1]
+              + [l for l in sorted(rivals, key=lambda l: -l["mentions"])
+                 if l["location"] != chosen["location"]])
+    counts = ", ".join(f"{_place_label(l['location'])} {_times(l['mentions'])}" for l in rivals)
+    mentions = [{"location": l["location"], "count": l["mentions"]} for l in rivals]
+    n = chosen["mentions"]
+    if len(rivals) == 1:
+        reason = ("Picked because it's the only confirmed place where the company operates. "
+                  + (f"The website mentions it {_times(n)}." if n else "The website doesn't name it."))
+    elif chosen.get("decided_by") == "mentions":
+        reason = f"Picked because the website mentions it most: {counts}."
+    elif chosen.get("decided_by") == "page_order":
+        tied = [l for l in rivals if l["location"] in chosen.get("contenders", [])]
+        cities = _and([l["location"].split(",")[0].strip() for l in tied])
+        how = "equally" if len({l["mentions"] for l in tied}) == 1 else "about equally"
+        reason = (f"{cities} are mentioned {how} on the website, so the first one listed on "
+                  f"{_page_name(chosen['listed_on'])} was picked: {counts}.")
+    else:
+        reason = ("No location is mentioned clearly more on the website, and no page of the "
+                  "company lists them in a clear order, so the first one found was picked: "
+                  f"{counts}.")
+    return {"location": chosen["location"], "reason": reason, "mentions": mentions,
+            "pages_counted": pages_counted, "decided_by": chosen.get("decided_by"),
+            "listed_on": chosen.get("listed_on")}
 
 def _site_pages(site_text):
     """Split fetch_site_text()'s text back into (page url, page text) pairs."""
@@ -354,6 +524,50 @@ def generate_profile(website, brand, location=None, attempts=2, site=None):
         "pages_read": pages,
     }
 
+def _same_page(a, b):
+    """The same page, ignoring http/https, www. and a trailing slash."""
+    def key(u):
+        u = re.sub(r"^https?://(www\.)?", "", (u or "").strip().lower())
+        return u.split("#")[0].rstrip("/")
+    return key(a) == key(b)
+
+def location_count_text(website, site, detected):
+    """The text location mentions are counted in (see choose_location): the full
+    text of every page read (not cut to SITE_MAX_CHARS), plus the company's own
+    pages that detection cited (its sources and the pages of its locations;
+    legal pages skipped, see LOCATION_SKIP_PAGE_WORDS), each fetched once with the usual page time limit; at most
+    LOCATION_CITED_PAGES of them, none started after SITE_READ_TIME_LIMIT.
+    Returns (text as "[url]\npage text" blocks, urls counted)."""
+    pages = list(getattr(site, "full_pages", None) or _site_pages(site[0] if site else ""))
+    ours = url_domain("https://" + normalize_website(website or ""))
+    cited = list(detected.get("sources") or []) + [l.get("source") for l in detected.get("locations") or []]
+    own = []
+    for url in cited:
+        if not (isinstance(url, str) and url.startswith("http")):
+            continue
+        dom = url_domain(url)
+        if not (ours and dom and (dom == ours or dom.endswith("." + ours))):
+            continue
+        path_words = re.split(r"[^a-z]+", urlparse(url).path.lower())
+        if any(w in config.LOCATION_SKIP_PAGE_WORDS for w in path_words):
+            continue  # a legal page (see LOCATION_SKIP_PAGE_WORDS)
+        if any(_same_page(url, u) for u, _ in pages) or any(_same_page(url, u) for u in own):
+            continue
+        own.append(url)
+    started = time.monotonic()
+    for url in own[:config.LOCATION_CITED_PAGES]:
+        if time.monotonic() - started > config.SITE_READ_TIME_LIMIT:
+            log.info("  (reading the cited pages took too long: the others are skipped)")
+            break
+        try:
+            final_url, text, _ = _fetch_page(url)
+        except Exception as e:
+            log.info(f"  (couldn't read cited page {url}: {type(e).__name__})")
+            continue
+        if not any(_same_page(final_url, u) for u, _ in pages):
+            pages.append((final_url, text))
+    return "\n\n".join(f"[{u}]\n{t}" for u, t in pages), [u for u, _ in pages]
+
 def detect_company(website, on_progress=None):
     """Read the website and detect the company's name and location.
     Returns {"site": (text, pages) or None, "detected": {...}, "warnings": [...],
@@ -377,8 +591,10 @@ def detect_company(website, on_progress=None):
     except Exception as e:
         detection_failed = scrub_secrets(f"{type(e).__name__}: {e}")
         warnings.append(f"Detection failed: {detection_failed}")
+    count_text, counted = location_count_text(website, site, detected)
     chosen, detected["locations"] = choose_location(detected.get("locations"), website,
-                                                    site[0] if site else "")
+                                                    site[0] if site else "", count_text)
+    detected["location_pick"] = pick_reason(chosen, detected["locations"], counted)
     if chosen:
         detected["location"], detected["location_source"] = chosen["location"], chosen["source"]
         detected["location_check"] = chosen["check"]
@@ -472,6 +688,9 @@ def prepare_check(website, name=None, location=None, company=None, on_progress=N
         "location_source": location_source,   # "detected", "user" or None
         "location_page": location_page,       # the page that states it (detected only)
         "location_check": check_loc or None,  # how the detected location was checked
+        # Which location was pre-selected after detection and why, with the website
+        # mention counts (see choose_location). Kept even if the person changed it.
+        "location_pick": detected.get("location_pick"),
         "match_names": match_names,
     }
 

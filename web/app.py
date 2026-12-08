@@ -269,7 +269,8 @@ def _confirm_page(check_id, p, error=None, status=200, name=None):
     locations = det.get("locations") or []
     chosen = None
     if det.get("location") and (det.get("location_check") or {}).get("confirmed"):
-        chosen = {"location": det["location"], "page": det["location_check"].get("page")}
+        chosen = {"location": det["location"], "page": det["location_check"].get("page"),
+                  "reason": (det.get("location_pick") or {}).get("reason")}
     name = name if name is not None else (p.get("name") or det.get("name")
                                           or util.domain_stem(p["website"]).capitalize())
     detection_failed = bool((p.get("company") or {}).get("detection_failed"))

@@ -62,9 +62,16 @@ def _download_page(url):
     parser.feed(html)
     return final_url, "\n".join(parser.parts), parser.links
 
+class SiteText(tuple):
+    """(text, pages read): the text cut to SITE_MAX_CHARS, as sent to the AI.
+    .full_pages: [(url, full visible text)] of every page read, not cut (used to
+    count how often each location is mentioned)."""
+    full_pages = ()
+
 def fetch_site_text(website):
     """Homepage plus up to SITE_MAX_PAGES internal pages, as visible text.
-    No new page is started after SITE_READ_TIME_LIMIT seconds."""
+    No new page is started after SITE_READ_TIME_LIMIT seconds.
+    Returns a SiteText: (text cut to SITE_MAX_CHARS, urls read), .full_pages."""
     started = time.monotonic()
     home_url, text, links = None, "", []
     for scheme in ("https://", "http://"):
@@ -99,7 +106,7 @@ def fetch_site_text(website):
             seen.add(url)
             pages.append(url)
 
-    chunks, read = [f"[{home_url}]\n{text}"], [home_url]
+    chunks, read, full = [f"[{home_url}]\n{text}"], [home_url], [(home_url, text)]
     for url in pages:
         if time.monotonic() - started > config.SITE_READ_TIME_LIMIT:
             log.info(f"  (site reading took over {config.SITE_READ_TIME_LIMIT}s: "
@@ -109,12 +116,15 @@ def fetch_site_text(website):
             final_url, page_text, _ = _fetch_page(url)
             chunks.append(f"[{final_url}]\n{page_text}")
             read.append(final_url)
+            full.append((final_url, page_text))
         except Exception as e:
             log.info(f"  (skipped {url}: {type(e).__name__})")
     combined = "\n\n".join(chunks)[:SITE_MAX_CHARS]
     if len(combined.strip()) < 200:
         raise RuntimeError("the site has almost no readable text (it may need JavaScript to load)")
-    return combined, read
+    site = SiteText((combined, read))
+    site.full_pages = full
+    return site
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):
