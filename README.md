@@ -1,12 +1,26 @@
 # AI visibility check
 
-Checks whether AI assistants mention your brand when people ask them for
-recommendations. `check.py` asks each question in `questions.txt` to OpenAI
-(and optionally Gemini), records which companies each answer names and where
-your brand appears, and saves everything to `results.json`. `python -m report` turns
-that file into a single self-contained `report.html`. The report has a score
-ring, per-platform tallies, every answer, a PDF download and a shareable score
-image.
+Checks whether AI assistants recommend a company when customers ask them.
+
+You give it a website. It reads the site, detects the company's name and location
+(OpenAI with web search) and lets you confirm them. It then writes six questions a
+customer might ask, puts each one to OpenAI, Gemini and Anthropic (each with web
+search), and records which companies every answer names and where yours comes. The
+result is a report.
+
+**Report sections**
+
+- Built: Your score, What a customer saw, Vs top competitor, Your story, Who AI
+  recommends, Your fixes, Can AI read your site?, Where competitors get picked,
+  Sites AI relied on, Did AI link to your website?, Every answer.
+- Still "Coming soon" (left out of the PDF): Why AI picks them, Check again, Ask AI
+  yourself.
+
+The report is one self-contained HTML page with **Download PDF** and **Save score
+image** buttons.
+
+Answers that fail or time out are never counted as "not mentioned". They are left out
+of the score and shown as "Didn't answer".
 
 ## Install
 
@@ -16,77 +30,250 @@ python -m venv venv
 pip install -r requirements.txt
 ```
 
-On macOS/Linux, activate with `source venv/bin/activate`.
+## API keys (.env)
 
-## Add your API keys
+The code reads three keys from `.env` in the project folder:
 
-Copy the example file and put your own keys in the copy:
+```
+OPENAI_API_KEY=...
+GEMINI_API_KEY=...
+ANTHROPIC_API_KEY=...
+```
+
+`.env.example` lists all three. To leave a platform out, set
+`USE_ANTHROPIC = False` in `aivis/config.py`. Gemini can be turned off the same way,
+with `USE_GEMINI = False`. `.env` is in `.gitignore`, so it is never committed.
+
+To check one key, `test_gemini.py` and `test_anthropic.py` each send one short
+question (one paid call each).
+
+## Run the web app
 
 ```powershell
-copy .env.example .env
+python app.py
 ```
 
+Then open http://127.0.0.1:5000. The app listens on this computer only.
+
+On Windows, `start_app.bat` does the same in one step:
+- It first stops anything already listening on port 5000.
+- It opens the browser and writes the app's output to `app.log`.
+
+In the app:
+- Enter a website and press **Check**.
+- **Quick check** asks each question once instead of `RUNS_PER_QUESTION` times, all at
+  once.
+- **More options**: company name, location, and companies to leave out of the
+  comparison. Typing a location skips the "Is this right?" screen.
+- At most 2 checks run at the same time.
+- The web app never falls back to `questions.txt`, and it only starts once the
+  location is confirmed or typed in.
+- While a check runs, the progress page shows a live table of answers. When it's done,
+  the page opens the report (`/report/<id>`).
+
+Stopping the app with Ctrl+C saves any running check as "incomplete". The terminal
+prints one line for each check it saved.
+
+## Run from the command line
+
+```powershell
+python check.py
 ```
-OPENAI_API_KEY=your_key_here
-GEMINI_API_KEY=your_key_here
+
+It asks for the website, shows what it detected, and asks you to accept or type the
+name and location. Enter accepts a detected location only if it was confirmed on the
+company's own site. The check then runs and prints the results.
+
+- Each check is saved to `results/<id>.json`, and the latest one is also written to
+  `results.json`.
+- If the questions can't be written from the website, the general questions in
+  `questions.txt` are used, with a warning.
+- Ctrl+C saves the answers so far as "incomplete".
+
+Options (`python check.py --help` lists them):
+
+| Option | What it does |
+|---|---|
+| `--profile-only` | Detect the company and write the questions, then stop before asking any platform |
+| `--platforms LIST` | Platforms for this run, e.g. `openai` or `openai,anthropic` (default: OpenAI plus whatever `USE_GEMINI` / `USE_ANTHROPIC` turn on) |
+| `--runs N` | Runs per question (default 3) |
+| `--workers N` | Answer calls running at once (default 6) |
+| `--deadline N` | Seconds to wait for one answer before it counts as "Didn't answer" (default 45) |
+| `--openai-model NAME` | Model for the OpenAI answers this run |
+| `--exclude NAME` | Leave a company out of the competitor analysis; repeat for several (also works with `--reanalyze`) |
+
+These redo one part of a saved check and save it back into that file:
+
+| Option | What it does | AI calls |
+|---|---|---|
+| `--reanalyze FILE` | Competitor analysis (Who AI recommends, Vs top competitor, Where competitors get picked) | None if the saved name grouping covers every name. Otherwise one call to group the new names |
+| `--regroup` | With `--reanalyze`: ask for a fresh name grouping instead of reusing the saved one | One |
+| `--resources FILE` | Sites AI relied on, from the saved sources | None |
+| `--restory FILE` | Your story | One |
+| `--recrawl FILE` | Can AI read your site? (requests to the website only) | None |
+| `--refixes FILE` | Your fixes, from the saved data | None |
+
+For example:
+
+```powershell
+python check.py --resources results/<id>.json
 ```
 
-`.env` is listed in `.gitignore`, so it is never committed. The Gemini key
-is only needed if you turn Gemini on (see below).
+There is no "quick" option on the command line. Use `--runs 1` instead.
 
-## Run
+## Build a report file
 
-1. Put your questions in `questions.txt`, one per line.
-2. Run the check. It asks only for the brand's website (`zaka.ai`,
-   `www.zaka.ai` or a full `https://` address), then detects the company's
-   name and location with OpenAI web search. Press Enter to accept them or
-   type your own:
+```powershell
+python -m report
+```
 
-   ```powershell
-   python check.py
-   ```
+Reads `results.json` (the latest command-line check) and writes `report.html`. In the
+web app, every saved check has its report at `/report/<id>`.
 
-3. Build the report from `results.json`:
+## Settings
 
-   ```powershell
-   python -m report
-   ```
+All settings are in `aivis/config.py`:
+- **Models:** `OPENAI_MODEL`, `OPENAI_ANSWER_MODEL`, `GEMINI_MODEL`, `ANTHROPIC_MODEL`.
+- **Which platforms run:** `USE_GEMINI`, `USE_ANTHROPIC`.
+- **Runs, workers and the answer deadline:** `RUNS_PER_QUESTION`, `WORKERS`,
+  `DEADLINE`.
+- **Questions and competitors:** `GENERATE_QUESTIONS`, `EXCLUDED_COMPETITORS`.
+- **Site reading and the site check:** `SITE_*` and `CRAWL_*`.
+- **Retries:** `RATE_LIMIT_*` and `GEMINI_RETRIES` / `GEMINI_RETRY_WAIT`.
 
-4. Open `report.html` in a browser. Use **Download PDF** to print it and
-   **Save score image** for a 1200×630 PNG.
+The story model is `STORY_MODEL` in `aivis/analysis/story.py`.
 
-## Run from other code
+**Time limits** are in the "Time limits" block of `aivis/config.py`. Every outside call
+has one:
+- the client timeouts `OPENAI_TIMEOUT`, `GEMINI_TIMEOUT` and `ANTHROPIC_TIMEOUT`;
+- `BRANDS_TIME_LIMIT`, `DETECTION_TIME_LIMIT`, `REPAIR_TIME_LIMIT`,
+  `QUESTIONS_TIME_LIMIT`, `GROUPING_TIME_LIMIT`, `STORY_TIME_LIMIT`;
+- `SITE_PAGE_TIME_LIMIT`, `SITE_READ_TIME_LIMIT`, `CRAWL_REQUEST_TIME_LIMIT`;
+- `CHECK_TIME_LIMIT` for the whole check (30 minutes).
+
+A call that hits its limit counts as "timed out", a failure, never as "not mentioned".
+
+## How checks are saved
+
+Each check is one file, `results/<id>.json`, where `<id>` looks like
+`20261208-135712-zaka-a88c22`. It's saved as it goes:
+
+- **`"status": "running"`:** saved as soon as the questions are written, then again
+  after every answer, together with the summary so far.
+- **`"status": "complete"`:** saved at the end.
+- **`"status": "incomplete"`:** the check stopped early (an error, Ctrl+C, the app
+  stopping, or `CHECK_TIME_LIMIT`). The file keeps every answer so far, plus
+  `"stopped_because"` and `"answers_planned"`. The report, the web app and the command
+  line say "This check didn't finish" and give the `--re…` commands for the analyses
+  that didn't run.
+
+Checks saved before `"status"` existed count as complete.
+
+Every save goes to a temporary file first, which then replaces the old one, so a crash
+never leaves a half-written file.
+
+## Project structure
+
+```
+app.py                 starts the web app (the app itself is web/app.py)
+check.py               starts the command line (the code is aivis/cli.py)
+start_app.bat          Windows: stop whatever is on port 5000, start the app, log to app.log
+questions.txt          general questions, used by the command line when none can be written
+requirements.txt       Python packages
+pytest.ini             test settings (tests/ only)
+test_gemini.py         one Gemini call, to check the key and model
+test_anthropic.py      one Anthropic call, to check the key and model
+
+aivis/                 the checker itself
+  config.py            settings: models, platforms, runs, time limits; loads .env
+  util.py              small helpers that import nothing from aivis (see below)
+  storage.py           check ids, the safe save, load, and the "didn't finish" wording
+  providers/
+    __init__.py        shared by the platforms: cited sources, retrying after a rate limit
+    openai.py          OpenAI client and answers (web search)
+    gemini.py          Gemini client and answers (Google Search grounding)
+    anthropic.py       Anthropic client and answers (web search)
+  site/
+    fetch.py           the one place that downloads web pages
+    crawl_check.py     "Can AI read your site?" (robots.txt and pages, no AI calls)
+  matching.py          reading the brands out of an answer and matching yours (whole words)
+  profile.py           detecting the company and its location, writing the questions
+  analysis/
+    competitors.py     Who AI recommends / Vs top competitor / Where competitors get picked
+    sources.py         Sites AI relied on / Did AI link to your website?
+    story.py           Your story: what the site says against what the answers say
+    fixes.py           Your fixes: up to five, from the saved check only
+  pipeline.py          run_check: a whole check, step by step; ALL_PLATFORMS; the summary
+  cli.py               the command line: options, questions to you, printing
+
+web/
+  app.py               the Flask app: routes, background checks, progress, saving on stop
+  templates/           home.html, confirm.html, progress.html, message.html, style.css
+
+report/
+  build.py             build_report(): puts the parts together into one HTML page
+  template.html        the page skeleton
+  style.css            the report's styles
+  script.js            builds every section from the check's data, in the browser
+  __main__.py          python -m report: results.json -> report.html
+
+tests/                 offline tests (see below)
+  conftest.py          fake API keys, fake AI clients, network blocked, temporary results folder
+  fixtures/            a small invented check (BrightPath), its website text, a detection reply
+  report_dom.js        runs the report's script under Node.js and prints what a reader sees
+  test_*.py            one file per area (website, brands, location, detection, analyses,
+                       report, web app, summary, failures, saving, offline guard)
+```
+
+**Why `util.py` exists:** almost every module needs a few small things: the logger,
+hiding API keys in error messages, cleaning up website addresses, the progress stage
+names and the time-limit helper. `util.py` imports nothing from `aivis`, so any module
+can import it without creating an import loop.
+
+**Why `ALL_PLATFORMS` is in `pipeline.py`:** it maps each platform to its answer
+function in `openai.py`, `gemini.py` and `anthropic.py`. Those three files import
+shared helpers from `providers/__init__.py`. If the map lived there too, that file
+would have to import the three files that import it, which is a loop. `pipeline.py`
+is where the map is used, and `cli.py` imports it from there.
+
+## Tests
+
+```powershell
+python -m pytest
+```
+
+The tests run fully offline:
+- `.env` is never read, and the API keys are fake.
+- The AI clients are replaced by fakes, and any network connection makes the test
+  fail.
+- Checks are saved to a temporary folder, never to `results/`.
+
+The report tests that run the page's script need Node.js (`node` on the PATH). Without
+it they are skipped.
+
+## Using it from other code
 
 ```python
-from check import run_check
+from aivis.pipeline import run_check
 
-results = run_check("zaka.ai", runs=1, platforms=["openai"],
-                    on_progress=lambda stage, done, total, platform, question: ...)
-print(results["id"], results["summary"]["percent_named"])
+results = run_check("zaka.ai", name="ZAKA", location="Beirut, Lebanon",
+                    runs=1, platforms=["openai"])
+print(results["status"], results["summary"]["percent_named"], results["file"])
 ```
 
-Leave `name` and `location` out to detect them, or pass them to skip
-detection (`location=""` leaves it empty). Each check is saved to
-`results/<id>.json`; the command line also writes the latest one to
-`results.json`.
+This makes real AI calls. Leave `name` and `location` out to detect them; with
+`location=""` the location is left empty without detecting. Other useful arguments:
+`workers`, `deadline`, `exclude`, `on_progress(stage, done, total, platform, question)`
+and `on_answer(record)`. With `profile_only=True` it returns after writing the
+questions, without asking any platform or saving.
 
-## Gemini is optional
+The check is saved to `results/<id>.json`, and its path is in `results["file"]`.
 
-Gemini is off by default. To include it, set this at the top of `check.py`:
+To build a report from a saved check:
 
 ```python
-USE_GEMINI = True
+from aivis.storage import load_results
+from report import build_report
+
+html = build_report(load_results("results/<id>.json"))
 ```
-
-Gemini calls time out after 60 seconds; a failed call is recorded as an error
-and the check moves on. `test_gemini.py` sends one short question to check
-that your Gemini key and model work.
-
-## Report sections
-
-Built: **Your score**, **What a customer saw** and **Every answer**.
-
-Placeholders that show "Coming soon" (and are left out of the PDF):
-Vs top competitor, Your story, Who AI recommends, Your fixes,
-Why AI picks them, Can AI read your site?, Where competitors get picked,
-Check again, Ask AI yourself.
