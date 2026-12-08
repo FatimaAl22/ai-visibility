@@ -26,6 +26,16 @@
     const a = document.createElement("a"); a.className = "btn"; a.href = retry || "/"; a.textContent = "Try again";
     box.append(p, a);
   }
+  // Stopped early, but the answers so far are saved: not "still running", not "failed".
+  function incomplete(message, reportUrl) {
+    const box = $("box");
+    box.textContent = "";
+    const h = document.createElement("p"); h.className = "stage"; h.textContent = "This check didn't finish";
+    const p = document.createElement("p"); p.className = "error"; p.textContent = message;
+    const a = document.createElement("a"); a.className = "btn"; a.href = reportUrl;
+    a.textContent = "See the answers saved so far";
+    box.append(h, p, a);
+  }
   async function poll() {
     let s;
     try {
@@ -39,6 +49,7 @@
     if (s.state === "done") { location.href = "/report/" + encodeURIComponent(id); return; }
     if (s.state === "confirm") { location.href = s.confirm_url; return; }
     if (s.state === "failed") return fail(s.message, s.retry_url);
+    if (s.state === "incomplete") return incomplete(s.message, s.report_url);
     $("stage").textContent = s.stage_text;
     const pct = s.total ? Math.round(100 * s.done / s.total) : 0;
     $("bar").style.width = pct + "%";

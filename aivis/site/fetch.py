@@ -8,10 +8,11 @@ import urllib.request
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
 
+from aivis import config
 from aivis.config import (CRAWL_MAX_REQUESTS, CRAWL_MAX_SECONDS, CRAWL_TIMEOUT, SITE_MAX_CHARS,
                           SITE_MAX_PAGES, SITE_PAGE_HINTS, SITE_SKIP_SEGMENTS, SITE_TIMEOUT,
                           SITE_USER_AGENT)
-from aivis.util import log, scrub_secrets
+from aivis.util import TimedOut, log, scrub_secrets, with_time_limit
 
 class _PageParser(HTMLParser):
     """Collects visible text (no script/style/etc.) and the page's links."""
@@ -40,7 +41,12 @@ class _PageParser(HTMLParser):
                 self.parts.append(text)
 
 def _fetch_page(url):
-    """Returns (final_url, visible_text, links) for an HTML page."""
+    """Returns (final_url, visible_text, links) for an HTML page. SITE_TIMEOUT is
+    per network wait; the whole download has SITE_PAGE_TIME_LIMIT."""
+    return with_time_limit(lambda: _download_page(url), config.SITE_PAGE_TIME_LIMIT,
+                           "page download")
+
+def _download_page(url):
     req = urllib.request.Request(url, headers={
         "User-Agent": SITE_USER_AGENT,
         "Accept": "text/html,application/xhtml+xml",
@@ -57,7 +63,9 @@ def _fetch_page(url):
     return final_url, "\n".join(parser.parts), parser.links
 
 def fetch_site_text(website):
-    """Homepage plus up to SITE_MAX_PAGES internal pages, as visible text."""
+    """Homepage plus up to SITE_MAX_PAGES internal pages, as visible text.
+    No new page is started after SITE_READ_TIME_LIMIT seconds."""
+    started = time.monotonic()
     home_url, text, links = None, "", []
     for scheme in ("https://", "http://"):
         try:
@@ -93,6 +101,10 @@ def fetch_site_text(website):
 
     chunks, read = [f"[{home_url}]\n{text}"], [home_url]
     for url in pages:
+        if time.monotonic() - started > config.SITE_READ_TIME_LIMIT:
+            log.info(f"  (site reading took over {config.SITE_READ_TIME_LIMIT}s: "
+                     f"the other pages are skipped)")
+            break
         try:
             final_url, page_text, _ = _fetch_page(url)
             chunks.append(f"[{final_url}]\n{page_text}")
@@ -132,6 +144,15 @@ class _CrawlBudget:
         req = urllib.request.Request(url, headers={
             "User-Agent": user_agent, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
             "Accept-Language": "en"})
+        try:  # CRAWL_TIMEOUT is per network wait; the whole request has CRAWL_REQUEST_TIME_LIMIT
+            # A copy: a late request that is abandoned can't change what was returned.
+            return with_time_limit(lambda: self._request(req, dict(out), max_bytes),
+                                   config.CRAWL_REQUEST_TIME_LIMIT, "request")
+        except TimedOut as e:
+            out["error"] = str(e)
+            return out
+
+    def _request(self, req, out, max_bytes):
         try:
             resp = self.opener.open(req, timeout=CRAWL_TIMEOUT)
         except urllib.error.HTTPError as e:

@@ -3,7 +3,8 @@ answers, summary, analyses, save). No input() or print() here."""
 import threading
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeout
 from datetime import datetime
 from functools import partial
 
@@ -11,6 +12,7 @@ from aivis.analysis.competitors import analyze_competitors
 from aivis.analysis.fixes import analyze_fixes
 from aivis.analysis.sources import analyze_sources
 from aivis.analysis.story import analyze_story
+from aivis import config
 from aivis.config import (ANTHROPIC_MODEL, CRAWL_MAX_SECONDS, CRAWL_TIMEOUT, DEADLINE,
                           EXCLUDED_COMPETITORS, GEMINI_MODEL, OPENAI_ANSWER_MODEL, OPENAI_MODEL,
                           RUNS_PER_QUESTION, WORKERS, default_platforms)
@@ -23,7 +25,8 @@ from aivis.providers.openai import ask_openai
 from aivis.site.crawl_check import crawl_check
 from aivis.storage import new_check_id, save_results
 from aivis.util import (STAGE_ANALYZING, STAGE_ANSWER, STAGE_ASKING, STAGE_CRAWL, STAGE_SAVING,
-                        STAGE_STORY, _call_stats, _notify, log, normalize_website, scrub_secrets)
+                        STAGE_STORY, TimedOut, _call_stats, _notify, log, normalize_website,
+                        scrub_secrets)
 
 ALL_PLATFORMS = {"openai": ("OpenAI", ask_openai),
                  "gemini": ("Gemini", ask_gemini),
@@ -31,6 +34,27 @@ ALL_PLATFORMS = {"openai": ("OpenAI", ask_openai),
 
 class AnswerTimedOut(Exception):
     pass
+
+# Checks running in this process: id -> a function that saves the check as
+# "incomplete" with a reason. Used when the program stops (stop_running_checks).
+_running = {}
+_running_lock = threading.Lock()
+
+def stop_running_checks(reason="the program stopped"):
+    """Save every check still running in this process as "incomplete" with this
+    reason (the web app calls it when it stops). Returns one line per check saved,
+    e.g. "Saved check <id> as incomplete (the app stopped): 18 of 18 answers saved."."""
+    with _running_lock:
+        stoppers = list(_running.values())
+    return [line for line in (stop(reason) for stop in stoppers) if line]
+
+def _stop_reason(e):
+    """A short reason for a check that stopped because of this exception."""
+    if isinstance(e, KeyboardInterrupt):
+        return "stopped with Ctrl+C"
+    if isinstance(e, SystemExit):
+        return "the program stopped"
+    return scrub_secrets(f"{type(e).__name__}: {e}")
 
 def _call_with_deadline(fn, deadline, stats):
     """Run fn() in its own thread and wait at most `deadline` seconds.
@@ -57,7 +81,7 @@ def _call_with_deadline(fn, deadline, stats):
         raise box["error"]
     return box["value"]
 
-def _answer_one(question, name, ask, run, match_names, deadline=DEADLINE):
+def _answer_one(question, name, ask, run, match_names, deadline=DEADLINE, stop=None):
     """One answer and its brands. Runs in a worker thread. Never raises:
     errors go in the record. An answer not back within `deadline` seconds
     (retries included) is recorded as timed out: "Didn't answer"."""
@@ -95,6 +119,11 @@ def _answer_one(question, name, ask, run, match_names, deadline=DEADLINE):
             record["rate_limit_retries"] = live.get("rate_limit_retries", 0)
             if name == "Gemini":
                 record["retries"] = live.get("gemini_retries", 0)
+        if stop is not None and stop.is_set():
+            # The check stopped while this answer was on its way: it is dropped,
+            # so don't spend a brand-extraction call on it.
+            record["error"] = "the check stopped"
+            return record
         # A platform may return (text, extra fields): "sources", Gemini's "searches".
         if isinstance(reply, tuple):
             reply, extra = reply
@@ -111,6 +140,9 @@ def _answer_one(question, name, ask, run, match_names, deadline=DEADLINE):
             if (partners := joint_partners(match_names, b))]
         record["other_brands"] = [b for b in record["brands"]
                                   if find_brand(match_names, [b])[0] is None]
+    except TimedOut as e:  # e.g. "brand extraction timed out after 60s": a failure, not "not named"
+        record["timed_out"] = True
+        record["error"] = str(e)
     except Exception as e:
         record["error"] = scrub_secrets(f"{type(e).__name__}: {e}")
     return record
@@ -201,6 +233,13 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
     """Run a whole check and return the results dictionary (also saved to
     results/<id>.json, whose path is in results["file"]).
 
+    Saved as it goes: once the questions are written the file has "status":
+    "running" and gets every answer as it arrives; at the end "complete". If the
+    check stops early (an error, Ctrl+C, the program stopping, or CHECK_TIME_LIMIT)
+    the file keeps every answer so far with "status": "incomplete" and
+    "stopped_because". The error itself is raised again; the time limit isn't
+    an error (the results come back as "incomplete").
+
     website:      "example.com", "www.example.com" or a full https:// address.
     name, location: None = detect (one OpenAI web-search call, only if either is None).
                   location "" = leave it empty without detecting.
@@ -286,60 +325,145 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
              for q in questions
              for label, ask in chosen
              for run in range(1, runs + 1)]
-    if on_questions:
-        on_questions(list(questions), [label for label, _ in chosen], runs)
-    _notify(on_progress, STAGE_ASKING, 0, len(tasks))
-    if any(label == "Anthropic" for label, _ in chosen):
-        anthropic_client()  # create it once here, not from several threads at the same time
+    order = {(q, label, run): i for i, (q, label, _, run) in enumerate(tasks)}
 
-    lock, done = threading.Lock(), [0]
-    match_names = prep["profile"]["match_names"]
+    # Saved as it goes: "running" now, with every answer as it arrives, then
+    # "complete" at the end. If the check stops early the file keeps every answer
+    # so far, as "incomplete" with the reason.
+    results["status"] = "running"
+    results["answers_planned"] = len(tasks)
+    lock = threading.RLock()   # one save / on_progress / on_answer at a time
+    arrived = []
+    stopped = threading.Event()        # set once the check stops: late answers are dropped
+    path = [None]
 
-    def work(task):
-        q, label, ask, run = task
-        record = _answer_one(q, label, ask, run, match_names, deadline)
-        with lock:  # one on_progress / on_answer call at a time
-            done[0] += 1
-            if on_answer:
-                on_answer(record)
-            _notify(on_progress, STAGE_ANSWER, done[0], len(tasks), label, q)
-        return record
+    def save(**fields):
+        """Save now (under the lock), with the summary of the answers so far (the
+        same calculation as at the end), so the file can be read at any moment.
+        A failed save is logged; the check carries on."""
+        with lock:
+            results.update(fields)
+            results["records"] = sorted(arrived, key=lambda r: order[(r["question"], r["platform"], r["run"])])
+            results["summary"] = summarize(results["records"], questions,
+                                           [label for label, _ in chosen], runs, workers, deadline)
+            try:
+                path[0] = save_results(results, path[0])
+            except Exception as e:
+                log.warning(f"*** Couldn't save the check: {scrub_secrets(f'{type(e).__name__}: {e}')}")
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        # map() returns results in the order of tasks, whatever order they finish in.
-        records = list(pool.map(work, tasks))
+    def save_incomplete(reason):
+        """Keep every answer so far, with "incomplete" and the reason. Returns a
+        one-line note for the terminal (None if it was already saved as stopped)."""
+        stopped.set()
+        with lock:
+            if results["status"] != "running":
+                return None
+            results["stopped_because"] = reason
+            save(status="incomplete")
+            log.warning(f"*** The check didn't finish ({reason}). {len(arrived)} of {len(tasks)} "
+                        f"answers were saved to {path[0]}")
+            return (f"Saved check {check_id} as incomplete ({reason}): "
+                    f"{len(arrived)} of {len(tasks)} answers saved.")
 
-    results["records"] = records
-    results["summary"] = summarize(records, questions, [label for label, _ in chosen], runs,
-                                   workers, deadline)
-    crawl_thread.join(timeout=CRAWL_MAX_SECONDS + CRAWL_TIMEOUT + 15)
-    results["crawl"] = crawl_box.get("result") or {"error": "the site check didn't finish in time"}
+    save()
+    with _running_lock:
+        _running[check_id] = save_incomplete
 
-    _notify(on_progress, STAGE_ANALYZING, len(tasks), len(tasks))
     try:
-        results["analysis"] = analyze_competitors(results, exclude)
-    except Exception as e:  # the check itself is still good without it
-        results["analysis"] = {"error": scrub_secrets(f"{type(e).__name__}: {e}")}
-        log.warning(f"*** Competitor analysis failed: {results['analysis']['error']}")
-    try:
-        results["sources_analysis"] = analyze_sources(results)
-    except Exception as e:  # the check itself is still good without it
-        results["sources_analysis"] = {"available": False,
-                                       "error": scrub_secrets(f"{type(e).__name__}: {e}")}
-        log.warning(f"*** Sources analysis failed: {results['sources_analysis']['error']}")
+        if on_questions:
+            on_questions(list(questions), [label for label, _ in chosen], runs)
+        _notify(on_progress, STAGE_ASKING, 0, len(tasks))
+        if any(label == "Anthropic" for label, _ in chosen):
+            anthropic_client()  # create it once here, not from several threads at the same time
 
-    _notify(on_progress, STAGE_STORY, len(tasks), len(tasks))
-    try:
-        results["story"] = analyze_story(results)
-    except Exception as e:  # the check itself is still good without it
-        results["story"] = {"error": scrub_secrets(f"{type(e).__name__}: {e}")}
-        log.warning(f"*** Story comparison failed: {results['story']['error']}")
-    try:  # last: it reads the analysis, the sources and the story
-        results["fixes"] = analyze_fixes(results)
-    except Exception as e:  # the check itself is still good without it
-        results["fixes"] = []
-        log.warning(f"*** Fixes failed: {scrub_secrets(f'{type(e).__name__}: {e}')}")
-    results["seconds"] = round(time.time() - started, 1)
-    _notify(on_progress, STAGE_SAVING, len(tasks), len(tasks))
-    results["file"] = save_results(results)
-    return results
+        done = [0]
+        match_names = prep["profile"]["match_names"]
+        check_deadline = started + config.CHECK_TIME_LIMIT
+        limit = config.CHECK_TIME_LIMIT
+        out_of_time = "the check hit its overall time limit (" + (
+            f"{limit / 60:g} minutes)" if limit >= 60 else f"{limit:g} seconds)")
+
+        def work(task):
+            q, label, ask, run = task
+            if stopped.is_set():
+                return None
+            record = _answer_one(q, label, ask, run, match_names, deadline, stopped)
+            with lock:  # one save / on_progress / on_answer call at a time
+                if stopped.is_set():
+                    return None  # the check stopped while this answer was on its way
+                done[0] += 1
+                arrived.append(record)
+                save()
+                if on_answer:
+                    on_answer(record)
+                _notify(on_progress, STAGE_ANSWER, done[0], len(tasks), label, q)
+            return record
+
+        stop_reason = None
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
+            futures = [pool.submit(work, t) for t in tasks]
+            try:
+                for f in as_completed(futures, timeout=max(0.0, check_deadline - time.time())):
+                    f.result()  # an error in work() (e.g. in on_answer) stops the check
+            except FuturesTimeout:
+                stop_reason = out_of_time
+        finally:
+            # Unstarted answers are cancelled; answers on their way aren't waited for.
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        if stop_reason:
+            save_incomplete(stop_reason)
+        crawl_thread.join(timeout=max(0.0, min(CRAWL_MAX_SECONDS + CRAWL_TIMEOUT + 15,
+                                               check_deadline + 15 - time.time())))
+        results["crawl"] = crawl_box.get("result") or {"error": "the site check didn't finish in time"}
+        save()
+
+        def time_left():
+            return time.time() < check_deadline
+
+        _notify(on_progress, STAGE_ANALYZING, len(tasks), len(tasks))
+        if not time_left():
+            results["analysis"] = {"error": f"didn't run: {out_of_time}"}
+        else:
+            try:
+                results["analysis"] = analyze_competitors(results, exclude)
+            except Exception as e:  # the check itself is still good without it
+                results["analysis"] = {"error": scrub_secrets(f"{type(e).__name__}: {e}")}
+                log.warning(f"*** Competitor analysis failed: {results['analysis']['error']}")
+        try:
+            results["sources_analysis"] = analyze_sources(results)
+        except Exception as e:  # the check itself is still good without it
+            results["sources_analysis"] = {"available": False,
+                                           "error": scrub_secrets(f"{type(e).__name__}: {e}")}
+            log.warning(f"*** Sources analysis failed: {results['sources_analysis']['error']}")
+
+        _notify(on_progress, STAGE_STORY, len(tasks), len(tasks))
+        if not time_left():
+            results["story"] = {"error": f"didn't run: {out_of_time}"}
+        else:
+            try:
+                results["story"] = analyze_story(results)
+            except Exception as e:  # the check itself is still good without it
+                results["story"] = {"error": scrub_secrets(f"{type(e).__name__}: {e}")}
+                log.warning(f"*** Story comparison failed: {results['story']['error']}")
+        try:  # last: it reads the analysis, the sources and the story
+            results["fixes"] = analyze_fixes(results)
+        except Exception as e:  # the check itself is still good without it
+            results["fixes"] = []
+            log.warning(f"*** Fixes failed: {scrub_secrets(f'{type(e).__name__}: {e}')}")
+        if not stop_reason and not time_left():
+            save_incomplete(out_of_time)   # the analyses ran out of time
+        results["seconds"] = round(time.time() - started, 1)
+        _notify(on_progress, STAGE_SAVING, len(tasks), len(tasks))
+        stopped.set()
+        save(status="incomplete" if results.get("stopped_because") else "complete")
+        results["file"] = path[0]
+        return results
+    except BaseException as e:
+        save_incomplete(_stop_reason(e))
+        raise
+    finally:
+        stopped.set()
+        with _running_lock:
+            _running.pop(check_id, None)

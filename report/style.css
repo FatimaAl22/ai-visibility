@@ -276,3 +276,5 @@
   .missing-line { color: var(--warn); margin: 8px 0 0; }
   .didnt-run { color: var(--warn); }
   .no-answers:not(.tally), .tally.no-answers .num { color: var(--warn); font-style: italic; }
+  .unfinished { border: 1px solid var(--warn); color: var(--warn); border-radius: 10px;
+                padding: 10px 14px; margin: 0 0 12px; font-weight: 600; }

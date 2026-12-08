@@ -8,14 +8,15 @@ from aivis.config import ANTHROPIC_MODEL
 from aivis.providers import dedupe_sources, make_source
 
 # The Anthropic client is created on first use, so a missing key doesn't stop
-# runs without Anthropic. 60 s timeout, no automatic SDK retries.
+# runs without Anthropic. ANTHROPIC_TIMEOUT, no automatic SDK retries.
 _anthropic_client = None
 
 def anthropic_client():
     global _anthropic_client
     if _anthropic_client is None:
         _anthropic_client = anthropic.Anthropic(
-            api_key=os.getenv("ANTHROPIC_API_KEY"), timeout=60.0, max_retries=0)
+            api_key=os.getenv("ANTHROPIC_API_KEY"), timeout=float(config.ANTHROPIC_TIMEOUT),
+            max_retries=0)
     return _anthropic_client
 
 def anthropic_sources(blocks):

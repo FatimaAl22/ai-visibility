@@ -11,7 +11,8 @@ from aivis.matching import _word_pattern
 from aivis.providers import openai as openai_provider
 from aivis.site.fetch import fetch_site_text
 from aivis.util import (STAGE_DETECTING, STAGE_QUESTIONS, STAGE_READING, _notify, clean_url,
-                        domain_stem, log, normalize_website, scrub_secrets, url_domain)
+                        domain_stem, log, normalize_website, scrub_secrets, url_domain,
+                        with_time_limit)
 
 IDENTITY_PROMPT = """Search the web for the company whose website is {website}.
 Text from its website is included below, use it too.
@@ -63,12 +64,12 @@ def _save_broken_reply(text):
 def _repair_json(text):
     """Ask OPENAI_MODEL (no tools, JSON mode) to turn a broken reply into valid JSON
     with the same content. Raises ValueError if the repaired reply isn't valid either."""
-    r = openai_provider.openai_client.responses.create(
+    r = with_time_limit(lambda: openai_provider.openai_client.responses.create(
         model=OPENAI_MODEL,
         input=[{"role": "system", "content": JSON_REPAIR_PROMPT},
                {"role": "user", "content": text}],
         text={"format": {"type": "json_object"}},
-    )
+    ), config.REPAIR_TIME_LIMIT, "JSON repair")
     return _json_from_text(r.output_text or "")
 
 def _json_from_text(text):
@@ -84,12 +85,12 @@ def detect_identity(website, site_text=""):
     A reply that isn't valid JSON is saved to results/detect-broken-<time>.txt and
     repaired by one more call (_repair_json); if the repair isn't valid JSON either,
     the error is raised. Other errors (timeouts, API errors) are raised at once."""
-    r = openai_provider.openai_client.responses.create(
+    r = with_time_limit(lambda: openai_provider.openai_client.responses.create(
         model=OPENAI_MODEL,
         tools=[{"type": "web_search"}],
         input=IDENTITY_PROMPT.format(website=website,
                                      site_text=(site_text or "(could not be read)")[:SITE_MAX_CHARS]),
-    )
+    ), config.DETECTION_TIME_LIMIT, "detection")
     try:
         # ValueError covers json.JSONDecodeError and "the reply contained no JSON".
         d = _json_from_text(r.output_text or "")
@@ -303,11 +304,11 @@ def generate_profile(website, brand, location=None, attempts=2, site=None):
 
     banned = {brand.lower(), website.lower(), website.lower().removeprefix("www.").split(".")[0]}
     for attempt in range(1, attempts + 1):
-        r = openai_provider.openai_client.chat.completions.create(
+        r = with_time_limit(lambda: openai_provider.openai_client.chat.completions.create(
             model=OPENAI_MODEL,
             response_format={"type": "json_object"},
             messages=messages,
-        )
+        ), config.QUESTIONS_TIME_LIMIT, "question writing")
         reply = r.choices[0].message.content
         try:
             p = json.loads(reply)

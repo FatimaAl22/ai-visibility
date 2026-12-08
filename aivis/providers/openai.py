@@ -7,7 +7,7 @@ from aivis import config  # noqa: F401  (loads .env before the client is created
 from aivis.config import OPENAI_ANSWER_MODEL
 from aivis.providers import dedupe_sources, make_source
 
-openai_client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+openai_client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"), timeout=config.OPENAI_TIMEOUT)
 
 def openai_sources(response):
     """OpenAI Responses API: the url_citation annotations on the message's output_text."""

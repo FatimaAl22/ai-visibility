@@ -28,6 +28,30 @@ def scrub_secrets(text):
             text = text.replace(key, "[hidden]")
     return _KEY_LIKE.sub("[hidden]", text)
 
+class TimedOut(TimeoutError):
+    """An outside call didn't finish within its time limit."""
+
+def with_time_limit(fn, seconds, what):
+    """Run fn() and wait at most `seconds`. Returns its value or raises its error;
+    raises TimedOut("<what> timed out after Ns") if it is late. A late call can't
+    be stopped: it is abandoned (its thread ends at the client's own timeout)."""
+    box, finished = {}, threading.Event()
+
+    def target():
+        try:
+            box["value"] = fn()
+        except BaseException as e:
+            box["error"] = e
+        finally:
+            finished.set()
+
+    threading.Thread(target=target, daemon=True, name=f"limited-{what}").start()
+    if not finished.wait(seconds):
+        raise TimedOut(f"{what} timed out after {seconds:g}s")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
 def _count(name):
     setattr(_call_stats, name, getattr(_call_stats, name, 0) + 1)
 

@@ -41,11 +41,68 @@
     return `${answersMissing} of ${plural(total, "answer")} didn't come back (${parts.join(", ")}). ` +
       (answersBack ? `The score uses the ${answersBack} that did.` : "So there is no score.");
   }
+  // A check that didn't finish (saved early): what was saved, and what the score uses.
+  // Old checks have no "status": they were only ever saved at the end, so complete.
+  const status = data.status || "complete";
+  function unfinishedLine() {
+    if (status === "complete") return "";
+    const saved = data.records.length;
+    const planned = data.answers_planned || saved;
+    const why = status === "incomplete"
+      ? `This check didn't finish${data.stopped_because ? ` (${data.stopped_because})` : ""}`
+      : "This check hasn't finished: it is still running, or it stopped without saving why";
+    const back = saved - (data.records.filter(r => r.error).length);
+    const uses = !saved ? "There is no score."
+      : back === saved ? `The score uses those ${saved}.`
+      : back ? `The score uses the ${back} of them that came back.`
+      : "None of them came back, so there is no score.";
+    const missing = analysesNotRun();
+    let todo = "";
+    if (missing.length) {
+      const one = missing.length === 1;
+      todo = `the ${one ? "analysis" : "analyses"} didn't run: ${andList(missing.map(m => m[0]))}. ` +
+        `To add ${one ? "it" : "them"}: python check.py ${missing.map(m => m[1]).join(" / ")} ${reportFile}`;
+    }
+    if (saved && saved === planned)  // every answer came in: what is missing is the analyses
+      return `${why}. All ${saved} answers were saved` + (missing.length ? `, but ${todo}` : `. ${uses}`);
+    return `${why}: ${saved} of ${plural(planned, "answer")} ${saved === 1 ? "was" : "were"} saved. ${uses}` +
+      (missing.length ? " " + todo[0].toUpperCase() + todo.slice(1) : "");
+  }
+
+  // The analyses that run after the answers: [key in the file, name, command that adds it].
+  // Same list and wording as aivis/storage.py (unfinished_text).
+  const ANALYSES = [["analysis", "competitors", "--reanalyze"],
+                    ["sources_analysis", "sources", "--resources"],
+                    ["story", "story", "--restory"],
+                    ["crawl", "site check", "--recrawl"],
+                    ["fixes", "fixes", "--refixes"]];
+  const reportFile = `results/${data.id || "<id>"}.json`;
+  function analysesNotRun() {
+    return ANALYSES.filter(([key]) => {
+      const v = data[key];
+      return v == null || (typeof v === "object" && !Array.isArray(v) &&
+                           String(v.error || "").startsWith("didn't run"));
+    }).map(([, name, flag]) => [name, flag]);
+  }
+  function andList(xs) {
+    return xs.length === 1 ? xs[0] : xs.slice(0, -1).join(", ") + " and " + xs[xs.length - 1];
+  }
+  // A section with nothing saved: in a check that didn't finish, say so and give the
+  // command that adds it (never "Run a new check"); otherwise the usual text.
+  function notRunYet(what, flag, usual) {
+    if (status !== "complete")
+      return el("p", "soon didnt-run",
+        `${what} didn't run because this check didn't finish. To add it: python check.py ${flag} ${reportFile}`);
+    return el("p", "soon", usual);
+  }
+
   // A failed step: say it didn't run, and why (shortened).
-  function didntRun(reason) {
+  function didntRun(reason, flag) {
     let r = String(reason || "unknown error").replace(/\s+/g, " ").trim();
     if (r.length > 200) r = r.slice(0, 197) + "...";
-    return el("p", "soon didnt-run", `This part didn't run: ${r}`);
+    r = r.replace(/^didn't run: /, "");  // skipped steps already say "didn't run: <why>"
+    return el("p", "soon didnt-run", `This part didn't run: ${r}` +
+      (flag && status !== "complete" ? `. To add it: python check.py ${flag} ${reportFile}` : ""));
   }
 
   // ---------- Header ----------
@@ -360,6 +417,7 @@
 
   // ---------- Section builders ----------
   function buildScore(sec) {
+    if (status !== "complete") sec.append(el("p", "unfinished", unfinishedLine()));
     const pct = s.percent_named || 0;
     const panel = el("div", "panel score");
     panel.innerHTML = `
@@ -450,8 +508,9 @@
   }
   function noAnalysis(sec) {
     const p = el("div", "panel");
-    p.append(data.analysis && data.analysis.error ? didntRun(data.analysis.error)
-      : el("p", "soon", "No competitor analysis for this check yet. Run: python check.py --reanalyze results/" +
+    p.append(data.analysis && data.analysis.error ? didntRun(data.analysis.error, "--reanalyze")
+      : notRunYet("The competitor analysis", "--reanalyze",
+        "No competitor analysis for this check yet. Run: python check.py --reanalyze results/" +
         (data.id || "<id>") + ".json"));
     sec.append(p);
   }
@@ -630,8 +689,8 @@
     const st = data.story;
     const panel = el("div", "panel");
     if (!st || st.error) {
-      panel.append(st && st.error ? didntRun(st.error)
-        : el("p", "soon", "No story comparison for this check yet. Run: python check.py --restory results/" +
+      panel.append(st && st.error ? didntRun(st.error, "--restory")
+        : notRunYet("The story comparison", "--restory", "No story comparison for this check yet. Run: python check.py --restory results/" +
           (data.id || "<id>") + ".json"));
       return sec.append(panel);
     }
@@ -762,8 +821,8 @@
     if (S && S.available && !S.answers) { noAnswersBack(sec, "look at"); return null; }
     if (S && S.available) return S;
     const p = el("div", "panel");
-    p.append(S && S.error ? didntRun(S.error)
-      : el("p", "soon", "Run a new check to see the sites AI relied on."));
+    p.append(S && S.error ? didntRun(S.error, "--resources")
+      : notRunYet("The sources analysis", "--resources", "Run a new check to see the sites AI relied on."));
     sec.append(p);
     return null;
   }
@@ -850,7 +909,7 @@
     const panel = el("div", "panel");
     sec.append(panel);
     if (!Array.isArray(data.fixes)) {
-      panel.append(el("p", "soon", "No fixes for this check yet. Run: python check.py --refixes results/" +
+      panel.append(notRunYet("The fixes", "--refixes", "No fixes for this check yet. Run: python check.py --refixes results/" +
         (data.id || "<id>") + ".json"));
       return;
     }
@@ -952,8 +1011,8 @@
     const c = data.crawl;
     const panel = el("div", "panel");
     if (!c || c.error) {
-      panel.append(c && c.error ? didntRun(c.error)
-        : el("p", "soon", "No site check for this check yet. Run: python check.py --recrawl results/" +
+      panel.append(c && c.error ? didntRun(c.error, "--recrawl")
+        : notRunYet("The site check", "--recrawl", "No site check for this check yet. Run: python check.py --recrawl results/" +
           (data.id || "<id>") + ".json"));
       return sec.append(panel);
     }
@@ -1043,9 +1102,14 @@
               s.used ? `Searched the web (${s.count} ${s.count === 1 ? "query" : "queries"})`
                      : "No web search"));
           }
-          if (r && r.answer) box.append(answerBlock(r.answer));
-          else box.append(el("p", "empty",
-            r && r.timed_out ? `Didn't answer: no reply within ${s.deadline_seconds || "the time limit"}${s.deadline_seconds ? " seconds" : ""}.`
+          if (r && r.answer) {
+            box.append(answerBlock(r.answer));
+            // An answer whose brands couldn't be read (e.g. that step timed out): not counted.
+            if (r.error) box.append(el("p", "missing-line", `Not counted: ${r.error}.`));
+          } else box.append(el("p", "empty",
+            r && r.timed_out && r.error === "timed out"
+              ? `Didn't answer: no reply within ${s.deadline_seconds || "the time limit"}${s.deadline_seconds ? " seconds" : ""}.`
+            : r && r.timed_out ? `Didn't answer: ${r.error}.`
             : r && r.error ? "Error: " + r.error : "No answer."));
           group.append(box);
         }

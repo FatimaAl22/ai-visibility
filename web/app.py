@@ -5,6 +5,7 @@ Run:  python app.py   then open http://127.0.0.1:5000
 It listens on this computer only (127.0.0.1). API keys stay in .env on the
 server: they are never sent to a page, written to a log or shown in an error.
 """
+import atexit
 import json
 import os
 import re
@@ -50,6 +51,19 @@ NO_LOCATION = ("We couldn't confirm where this company is based. Add its city an
                "under More options and try again.")
 NO_QUESTIONS = ("We couldn't read enough of this website to write questions. "
                 "Try another address.")
+# A saved check that says "running" but isn't running in this app any more.
+APP_STOPPED = "the app stopped while it was running"
+
+
+
+def _save_running_checks_on_exit():
+    """When the app stops, every check still running is saved as "incomplete",
+    and each one is printed in the app's terminal."""
+    for line in pipeline.stop_running_checks("the app stopped"):
+        print(line, flush=True)
+
+
+atexit.register(_save_running_checks_on_exit)
 
 
 def valid_website(raw):
@@ -60,6 +74,25 @@ def valid_website(raw):
 
 def results_path(check_id):
     return os.path.join(config.RESULTS_DIR, f"{check_id}.json")
+
+
+def _saved_check(check_id):
+    """The saved check, or None. One that says "running" but isn't running in this
+    app (it stopped without saving why) is shown as incomplete."""
+    try:
+        data = storage.load_results(results_path(check_id))
+    except (OSError, ValueError):
+        return None
+    with _lock:
+        running_here = (_progress.get(check_id) or {}).get("state") == "running"
+    return data if running_here else storage.mark_stopped(data, APP_STOPPED)
+
+
+def _set_incomplete(check_id, data):
+    """The check stopped early but its answers so far are saved: say so."""
+    message = storage.unfinished_text(data)
+    app.logger.warning("check %s didn't finish: %s", check_id, message)
+    _set(check_id, state="incomplete", message=message)
 
 
 # ---------- Background checks ----------
@@ -124,6 +157,9 @@ def _run(check_id, website, name, location, runs, workers, exclude, company=None
                                      # an unconfirmed detected location stops the check
                                      require_confirmed_location=True,
                                      company=company)  # the site already read on confirmation
+        if storage.check_status(results) == "incomplete":
+            _set_incomplete(check_id, results)
+            return
         s = results["summary"]
         # Only a check where every answer failed with an error counts as failed;
         # answers that timed out are just "Didn't answer" in the report.
@@ -143,7 +179,11 @@ def _run(check_id, website, name, location, runs, workers, exclude, company=None
         # the page gets a friendly sentence.
         app.logger.error("check %s failed: %s", check_id,
                          util.scrub_secrets(f"{type(e).__name__}: {e}"))
-        _set(check_id, state="failed", message=FRIENDLY_FAILURE)
+        saved = _saved_check(check_id)
+        if saved and storage.check_status(saved) == "incomplete":  # answers so far are kept
+            _set_incomplete(check_id, saved)
+        else:
+            _set(check_id, state="failed", message=FRIENDLY_FAILURE)
     finally:
         _slots.release()
 
@@ -285,9 +325,15 @@ def progress(check_id):
     with _lock:
         p = dict(_progress.get(check_id) or {})
     if not p:
-        if os.path.exists(results_path(check_id)):
+        saved = _saved_check(check_id)
+        if saved is None:
+            abort(404)
+        if storage.check_status(saved) == "complete":
             return redirect(url_for("report", check_id=check_id))
-        abort(404)
+        # Didn't finish (e.g. the app stopped): the progress page shows "This check
+        # didn't finish" and the button to the answers saved so far (from /status).
+        return render_template("progress.html", check_id=check_id,
+                               website=saved.get("website") or "")
     return render_template("progress.html", check_id=check_id, website=p["website"])
 
 
@@ -299,14 +345,21 @@ def status(check_id):
         p = json.loads(json.dumps({k: v for k, v in (_progress.get(check_id) or {}).items()
                                    if k != "company"}))  # deep copy under the lock
     if not p:
-        if os.path.exists(results_path(check_id)):
+        saved = _saved_check(check_id)
+        if saved is None:
+            return jsonify({"error": "not found"}), 404
+        if storage.check_status(saved) == "complete":  # old checks have no status: complete
             return jsonify({"state": "done"})
-        return jsonify({"error": "not found"}), 404
+        return jsonify({"state": "incomplete", "message": storage.unfinished_text(saved),
+                        "report_url": url_for("report", check_id=check_id)})
     out = {k: p.get(k) for k in ("state", "stage", "done", "total", "platform", "question", "table",
                                  "site_check")}
     out["stage_text"] = STAGE_WORDS.get(p["stage"], "Working")
     if p["state"] == "confirm":
         out["confirm_url"] = url_for("confirm", check_id=check_id)
+    if p["state"] == "incomplete":
+        out["message"] = p.get("message")
+        out["report_url"] = url_for("report", check_id=check_id)
     if p["state"] == "failed":
         out["message"] = p.get("message") or FRIENDLY_FAILURE
         # "Try again" keeps what was typed; More options opens for a location problem.
@@ -320,8 +373,9 @@ def report(check_id):
     path = results_path(check_id)
     if not ID_RE.match(check_id) or not os.path.exists(path):
         abort(404)
-    with open(path, encoding="utf-8") as f:
-        data = json.load(f)
+    data = _saved_check(check_id)
+    if data is None:
+        abort(404)
     return build_report(data, home_link=url_for("home"))
 
 

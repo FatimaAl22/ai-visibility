@@ -3,12 +3,13 @@ our names (aliases), joint mentions ("AUB + ZAKA") and positions."""
 import json
 import re
 
+from aivis import config
 from aivis.config import OPENAI_MODEL
 from aivis.providers import openai as openai_provider
-from aivis.util import domain_stem, normalize_website
+from aivis.util import domain_stem, normalize_website, with_time_limit
 
 def extract_brands(answer):
-    r = openai_provider.openai_client.chat.completions.create(
+    r = with_time_limit(lambda: openai_provider.openai_client.chat.completions.create(
         model=OPENAI_MODEL,
         response_format={"type": "json_object"},
         messages=[
@@ -17,7 +18,7 @@ def extract_brands(answer):
                 "they first appear. Reply as JSON: {\"brands\": [\"...\", \"...\"]}"},
             {"role": "user", "content": answer},
         ],
-    )
+    ), config.BRANDS_TIME_LIMIT, "brand extraction")
     return json.loads(r.choices[0].message.content)["brands"]
 
 def _name_pattern(name):

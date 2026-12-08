@@ -53,6 +53,26 @@ def default_platforms():
     """Platform keys used when none are given: OpenAI plus the USE_ flags."""
     return ["openai"] + (["gemini"] if USE_GEMINI else []) + (["anthropic"] if USE_ANTHROPIC else [])
 
+# ---------- Time limits (seconds) ----------
+# Every outside call has one. A call that hits its limit is recorded as "timed out"
+# (a failure, never "not mentioned"); the check carries on without it. The limit is
+# on one call: waits after a rate limit (429) come on top. A late call can't be
+# stopped mid-way: it is abandoned and ends at its client timeout below.
+OPENAI_TIMEOUT = 120         # each OpenAI request, set on the client
+GEMINI_TIMEOUT = 60          # each Gemini request, set on the client
+ANTHROPIC_TIMEOUT = 60       # each Anthropic request, set on the client
+BRANDS_TIME_LIMIT = 60       # reading the brands out of one answer
+DETECTION_TIME_LIMIT = 120   # finding the company's name and location (web search)
+REPAIR_TIME_LIMIT = 60       # repairing a detection reply that wasn't valid JSON
+QUESTIONS_TIME_LIMIT = 90    # one question-writing call
+GROUPING_TIME_LIMIT = 90     # grouping competitor names
+STORY_TIME_LIMIT = 180       # comparing the story
+SITE_PAGE_TIME_LIMIT = 30    # one page download, start to end (SITE_TIMEOUT is per network wait)
+SITE_READ_TIME_LIMIT = 90    # no new pages after this long when reading a site
+CRAWL_REQUEST_TIME_LIMIT = 30  # one site-check request, start to end
+CHECK_TIME_LIMIT = 30 * 60   # the whole check: after this, no new answers are asked
+                             # and it is saved as "incomplete"
+
 CRAWL_TIMEOUT = 15        # seconds per request
 CRAWL_MAX_REQUESTS = 8    # requests in total, all to the entered website
 CRAWL_MAX_SECONDS = 60    # stop making new requests after this long

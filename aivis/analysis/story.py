@@ -4,6 +4,7 @@ import re
 from datetime import datetime
 from urllib.parse import urljoin, urlparse
 
+from aivis import config
 from aivis.config import SITE_SKIP_SEGMENTS
 from aivis.matching import _contains, _match_names_of, _name_pattern, _word_pattern
 from aivis.profile import _json_from_text
@@ -11,7 +12,7 @@ from aivis.providers import openai as openai_provider
 from aivis.providers import with_rate_limit_retry
 from aivis.site.fetch import _fetch_page
 from aivis.storage import load_results, save_results
-from aivis.util import log, normalize_website, scrub_secrets
+from aivis.util import log, normalize_website, scrub_secrets, with_time_limit
 
 STORY_MODEL = "gpt-6-luna"     # one call per check, no web search
 STORY_MAX_SNIPPETS = 15
@@ -228,12 +229,13 @@ def analyze_story(data):
     numbered = "\n".join(f"[S{s['n']}] ({s['platform']}) {s['text']}" for s in snippets)
     prompt_input = (f"Company: {data.get('brand')}\n\nWEBSITE TEXT\n{site_text}\n\nAI SNIPPETS\n{numbered}"
                     "\n\nReply with the json object described above.")
-    r = with_rate_limit_retry(lambda: openai_provider.openai_client.responses.create(
-        model=STORY_MODEL,
-        instructions=STORY_PROMPT,
-        input=prompt_input,
-        text={"format": {"type": "json_object"}},
-    ), "Story")
+    r = with_rate_limit_retry(lambda: with_time_limit(
+        lambda: openai_provider.openai_client.responses.create(
+            model=STORY_MODEL,
+            instructions=STORY_PROMPT,
+            input=prompt_input,
+            text={"format": {"type": "json_object"}},
+        ), config.STORY_TIME_LIMIT, "story"), "Story")
     out = _json_from_text(r.output_text)
     usage = getattr(r, "usage", None)
     in_tok = getattr(usage, "input_tokens", None)

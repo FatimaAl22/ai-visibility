@@ -4,12 +4,13 @@ import json
 from collections import Counter
 from datetime import datetime
 
+from aivis import config
 from aivis.config import EXCLUDED_COMPETITORS, OPENAI_MODEL
 from aivis.matching import _match_names_of, other_brands_of
 from aivis.providers import openai as openai_provider
 from aivis.providers import with_rate_limit_retry
 from aivis.storage import load_results, save_results
-from aivis.util import scrub_secrets
+from aivis.util import scrub_secrets, with_time_limit
 
 GROUPING_PROMPT = """Below is a JSON list of company or organization names taken from AI answers.
 Group the strings that refer to the SAME organization: abbreviations, full names,
@@ -39,12 +40,13 @@ def group_company_names(strings, counts=None):
     if len(strings) < 2:
         return {s: [s] for s in strings}, {"method": "none needed"}
     try:
-        r = with_rate_limit_retry(lambda: openai_provider.openai_client.chat.completions.create(
-            model=OPENAI_MODEL,
-            response_format={"type": "json_object"},
-            messages=[{"role": "system", "content": GROUPING_PROMPT},
-                      {"role": "user", "content": json.dumps(strings, ensure_ascii=False)}],
-        ), "Name grouping")
+        r = with_rate_limit_retry(lambda: with_time_limit(
+            lambda: openai_provider.openai_client.chat.completions.create(
+                model=OPENAI_MODEL,
+                response_format={"type": "json_object"},
+                messages=[{"role": "system", "content": GROUPING_PROMPT},
+                          {"role": "user", "content": json.dumps(strings, ensure_ascii=False)}],
+            ), config.GROUPING_TIME_LIMIT, "name grouping"), "Name grouping")
         raw = json.loads(r.choices[0].message.content)["groups"]
         if not isinstance(raw, dict):
             raise ValueError("groups is not an object")

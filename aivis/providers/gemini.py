@@ -12,7 +12,7 @@ from aivis.util import _count, log
 
 gemini_client = genai.Client(
     api_key=os.getenv("GEMINI_API_KEY"),
-    http_options=types.HttpOptions(timeout=60000),  # 60 s, in milliseconds
+    http_options=types.HttpOptions(timeout=config.GEMINI_TIMEOUT * 1000),  # in milliseconds
 )
 
 

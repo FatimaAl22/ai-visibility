@@ -14,7 +14,7 @@ from aivis.config import (ANTHROPIC_MODEL, DEADLINE, EXCLUDED_COMPETITORS, GEMIN
 from aivis.pipeline import ALL_PLATFORMS, run_check
 from aivis.profile import detect_company, prepare_check
 from aivis.site.crawl_check import recrawl_file
-from aivis.storage import save_results
+from aivis.storage import save_results, unfinished_text
 from aivis.util import (STAGE_ANALYZING, STAGE_ANSWER, STAGE_ASKING, STAGE_CRAWL,
                         STAGE_DETECTING, STAGE_QUESTIONS, STAGE_READING, STAGE_SAVING,
                         STAGE_STORY, domain_stem, log, normalize_website)
@@ -443,11 +443,20 @@ def main():
           f" | {runs} run{'' if runs == 1 else 's'} per question"
           f" | {workers} call{'' if workers == 1 else 's'} at once | {deadline}s per answer")
 
-    results = run_check(website, brand, location, runs=runs, platforms=platforms,
-                        workers=workers, on_progress=show_progress,
-                        openai_model=args.openai_model, prepared=prep, deadline=deadline,
-                        exclude=EXCLUDED_COMPETITORS + args.exclude)
+    try:
+        results = run_check(website, brand, location, runs=runs, platforms=platforms,
+                            workers=workers, on_progress=show_progress,
+                            openai_model=args.openai_model, prepared=prep, deadline=deadline,
+                            exclude=EXCLUDED_COMPETITORS + args.exclude)
+    except KeyboardInterrupt:
+        # run_check has already saved the answers so far as "incomplete" (the line above).
+        print("\nStopped. The answers so far are saved, marked \"incomplete\". Answers already "
+              "on their way can take up to a minute to end; press Ctrl+C again to quit now.")
+        raise SystemExit(130)
     records, summary = results["records"], results["summary"]
+    unfinished = unfinished_text(results)
+    if unfinished:
+        print("\n" + "!" * 70 + f"\n{unfinished}\n" + "!" * 70)
 
     # Results grouped by question and platform (records are in that order).
     for q in results["questions"]:
@@ -469,6 +478,8 @@ def main():
 
     total = summary["answers_succeeded"]
     print(f"\n=== SUMMARY for {results['brand']} ({runs} run{'' if runs == 1 else 's'} per question) ===")
+    if unfinished:
+        print(unfinished)
     print(f"Answers that succeeded: {total}"
           + (f" ({summary['answers_failed']} failed)" if summary["answers_failed"] else ""))
     if summary["answers_timed_out"]:
@@ -521,7 +532,8 @@ def main():
 
     # The latest check is also written to results.json, as before.
     latest = save_results(results, os.path.join(HERE, "results.json"))
-    print(f"\nSaved {len(records)} records to {results['file']}")
+    print(f"\nSaved {len(records)} records to {results['file']}"
+          + (" (incomplete)" if unfinished else ""))
     print(f"Latest check also written to {latest}")
     mins, secs = divmod(round(time.time() - started), 60)
     print(f"Took {mins}m {secs}s")
