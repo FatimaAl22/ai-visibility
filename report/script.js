@@ -72,6 +72,7 @@
   // The analyses that run after the answers: [key in the file, name, command that adds it].
   // Same list and wording as aivis/storage.py (unfinished_text).
   const ANALYSES = [["analysis", "competitors", "--reanalyze"],
+                    ["why", "why AI picks them", "--rewhy"],
                     ["sources_analysis", "sources", "--resources"],
                     ["story", "story", "--restory"],
                     ["crawl", "site check", "--recrawl"],
@@ -171,7 +172,8 @@
   const builders = { score: buildScore, customer: buildCustomer, answers: buildAnswers,
                      recommends: buildRecommends, competitor: buildCompetitor, where: buildWhere,
                      readable: buildReadable, story: buildStory,
-                     sources: buildSources, linked: buildLinked, fixes: buildFixes };
+                     sources: buildSources, linked: buildLinked, fixes: buildFixes,
+                     why: buildWhy };
 
   const main = document.getElementById("sections");
   const track = document.getElementById("track");
@@ -1005,6 +1007,158 @@
     } else {
       box.append(el("p", "cell-note", "No details saved for this fix."));
     }
+  }
+
+  // ---------- Why AI picks them (from data.why) ----------
+  // Every reason, caution and "they have, you don't" item points to snippets of the
+  // answers; the "Why we say this" toggles show the quote with its platform and question.
+  function buildWhy(sec) {
+    const w = data.why;
+    const panel = el("div", "panel");
+    sec.append(panel);
+    if (!w || typeof w !== "object") {
+      panel.append(notRunYet("Why AI picks them", "--rewhy",
+        "No reasons for this check yet. Run: python check.py --rewhy " + reportFile));
+      return;
+    }
+    if (w.error) { panel.append(didntRun(w.error, "--rewhy")); return; }
+    if (w.status === "skipped" || !Array.isArray(w.companies)) {
+      const r = String(w.reason || "it had nothing to work with");
+      panel.append(el("p", "soon", "Why AI picks them was skipped: " + r + (/[.!?]$/.test(r) ? "" : ".")));
+      return;
+    }
+    const snip = Object.fromEntries((w.snippets || []).map(x => [x.id, x]));
+    if (answersMissing)
+      panel.append(el("p", "missing-line", `Based on the ${plural(answersBack, "answer")} that came back. ` +
+        `${answersMissing} didn't come back and ${answersMissing === 1 ? "isn't" : "aren't"} counted.`));
+
+    // "They have, you don't": competitor reasons never given for us.
+    const gaps = w.they_have_you_dont || [];
+    const gapBox = el("div", "why-gaps");
+    gapBox.append(el("h3", null, "They have, you don't"));
+    if (!gaps.length)
+      gapBox.append(el("p", "cell-note", "AI gave no reason for a competitor that it didn't also give for you."));
+    const gl = el("ul");
+    for (const g of gaps) {
+      const li = el("li");
+      const names = [...new Set((g.from || []).map(f => f.company))];
+      li.append(el("span", "why-reason", g.reason || ""), el("span", "why-who", " · " + names.join(", ")));
+      const det = el("details");
+      det.append(el("summary", null, "Where this comes from"));
+      const body = el("div");
+      for (const f of g.from || []) {
+        const c = (w.companies || []).find(x => x.name === f.company);
+        const r = c && (c.reasons || []).find(x => x.reason === f.reason);
+        body.append(el("div", "why-from", `${f.company}: ${f.reason}`));
+        if (r) body.append(whyProof(r, snip));
+      }
+      det.append(body);
+      li.append(det);
+      gl.append(li);
+    }
+    gapBox.append(gl);
+    panel.append(gapBox);
+
+    // Your tone: a small three-step gauge with the quote behind it.
+    const t = w.our_tone;
+    const toneBox = el("div", "why-tone");
+    toneBox.append(el("span", "why-tone-label", "Your tone"));
+    if (t && t.tone) {
+      const gauge = el("span", "why-gauge");
+      for (const step of ["negative", "neutral", "positive"]) {
+        const seg = el("span", "seg " + step + (step === t.tone ? " on" : ""), step);
+        if (step === t.tone) seg.setAttribute("aria-current", "true");
+        gauge.append(seg);
+      }
+      toneBox.append(gauge);
+      const q = el("div", "why-tone-quote");
+      q.append(proofQuote(t.quote, snip[t.snippet]));
+      toneBox.append(q);
+    } else {
+      toneBox.append(el("span", "cell-note", "No quote backs how AI speaks about you."));
+    }
+    panel.append(toneBox);
+
+    // Cards: you first, then the competitors, as saved.
+    const A = getAnalysis();
+    const cards = el("div", "why-cards");
+    for (const c of w.companies) {
+      const card = el("div", "why-card" + (c.is_us ? " us" : ""));
+      card.append(el("div", "why-name", c.is_us ? `${c.name} (you)` : c.name));
+      const ac = A && [A.us, ...(A.companies || [])].find(x => x && x.name === c.name);
+      card.append(el("div", "cell-note", ac
+        ? `Named in ${ac.named} of ${plural(ac.answers, "answer")} that came back`
+        : `In ${plural(c.answers_with_snippets || 0, "answer")} that came back`));
+      const reasons = c.reasons || [];
+      if (!reasons.length) card.append(el("p", "soon why-none", "AI didn't give clear reasons for this company."));
+      else card.append(whyList(reasons, "reason", snip, "why-list"));
+      const cautions = c.cautions || [];
+      if (cautions.length) {
+        const box = el("div", "why-cautions");
+        box.append(el("div", "why-warn-title", c.is_us ? "AI warns about you:" : "AI warns:"));
+        box.append(whyList(cautions, "caution", snip, "why-list"));
+        card.append(box);
+      }
+      cards.append(card);
+    }
+    panel.append(cards);
+    if (w.created || w.model) {
+      const when = w.created ? new Date(w.created) : null;
+      panel.append(el("p", "cell-note story-meta",
+        "Read" + (when && !isNaN(when)
+          ? " on " + when.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "") +
+        (w.model ? ` with ${w.model}` : "") + ". Every quote was checked against the answers."));
+    }
+  }
+  // A list of reasons or cautions, each with its count and a "Why we say this" toggle.
+  function whyList(items, key, snip, cls) {
+    const ul = el("ul", cls);
+    for (const r of items) {
+      const li = el("li");
+      const top = el("div", "why-item");
+      top.append(el("span", "why-reason", r[key] || ""),
+                 el("span", "why-count", `in ${plural(r.answers || 0, "answer")}`));
+      const det = el("details");
+      det.append(el("summary", null, "Why we say this"));
+      const body = el("div");
+      body.append(whyProof(r, snip));
+      det.append(body);
+      li.append(top, det);
+      ul.append(li);
+    }
+    return ul;
+  }
+  // The quote with where it was said, then the other answers that say the same.
+  function whyProof(r, snip) {
+    const box = el("div", "why-proof");
+    box.append(proofQuote(r.quote, snip[r.quote_snippet]));
+    const seen = new Set();
+    const qs = snip[r.quote_snippet];
+    if (qs) seen.add(qs.platform + "|" + qs.question);
+    const more = [];
+    for (const id of r.snippets || []) {
+      const x = snip[id];
+      if (!x || seen.has(x.platform + "|" + x.question)) continue;
+      seen.add(x.platform + "|" + x.question);
+      more.push(x);
+    }
+    if (more.length) {
+      box.append(el("div", "cell-note", "Also said in:"));
+      const ul = el("ul");
+      for (const x of more) {
+        const li = el("li", "cell-note", `${x.platform}, asked “${x.question}”`);
+        li.title = x.text || "";
+        ul.append(li);
+      }
+      box.append(ul);
+    }
+    return box;
+  }
+  function proofQuote(quote, s) {
+    const q = el("div", "quote");
+    q.append(el("div", null, `“${quote || ""}”`));
+    if (s) q.append(el("div", "cell-note", `${s.platform}, asked “${s.question}”`));
+    return q;
   }
 
   function buildReadable(sec) {

@@ -463,13 +463,8 @@ def test_all_answers_in_but_no_analyses(full_check, tmp_path):
             f"--refixes results/{ID}.json")
     assert storage.unfinished_text(d) == line            # command line and web app
     lines = report_text(d, tmp_path)
-    # The report (report/script.js) has its own list and doesn't know "why" yet: it is
-    # added there with the "Why AI picks them" section. Until then it leaves "why" out.
-    report_line = ("This check didn't finish (the app stopped). All 4 answers were saved, but the "
-                   "analyses didn't run: competitors, sources, story, site check and fixes. To add "
-                   "them: python check.py --reanalyze / --resources / --restory / --recrawl / "
-                   f"--refixes results/{ID}.json")
-    assert lines[lines.index("Your score") + 1] == report_line
+    # The report (report/script.js) has its own list: it says the same.
+    assert lines[lines.index("Your score") + 1] == line
 
 
 def test_the_users_example_wording(full_check):
