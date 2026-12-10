@@ -19,6 +19,13 @@ GENERATE_QUESTIONS = True  # build questions from the brand's website; False = u
 # --exclude "Name" adds to this for one run (or one --reanalyze).
 EXCLUDED_COMPETITORS = []
 
+# "Why AI picks them" (aivis/analysis/why.py): us and the top competitors, with
+# the parts of the answers about each one, sent to WHY_MODEL in one call.
+WHY_MODEL = "gpt-6-luna"     # the same model as the story comparison
+WHY_COMPETITORS = 3          # top competitors compared with us
+WHY_MAX_SNIPPETS = 12        # answer snippets per company, at most
+WHY_SNIPPET_CHARS = 400      # a longer snippet is cut at a word
+
 SITE_TIMEOUT = 15          # seconds per page
 SITE_MAX_PAGES = 3         # internal pages to read besides the homepage
 SITE_MAX_CHARS = 8000      # visible text sent to the model
@@ -77,6 +84,7 @@ REPAIR_TIME_LIMIT = 60       # repairing a detection reply that wasn't valid JSO
 QUESTIONS_TIME_LIMIT = 90    # one question-writing call
 GROUPING_TIME_LIMIT = 90     # grouping competitor names
 STORY_TIME_LIMIT = 180       # comparing the story
+WHY_TIME_LIMIT = 120         # "Why AI picks them": the one reasons call
 SITE_PAGE_TIME_LIMIT = 30    # one page download, start to end (SITE_TIMEOUT is per network wait)
 SITE_READ_TIME_LIMIT = 90    # no new pages after this long when reading a site
 CRAWL_REQUEST_TIME_LIMIT = 30  # one site-check request, start to end

@@ -9,8 +9,10 @@ from aivis.analysis.competitors import reanalyze_file
 from aivis.analysis.fixes import refixes_file
 from aivis.analysis.sources import resources_file
 from aivis.analysis.story import STORY_MODEL, restory_file
+from aivis.analysis.why import rewhy_file
 from aivis.config import (ANTHROPIC_MODEL, DEADLINE, EXCLUDED_COMPETITORS, GEMINI_MODEL, HERE,
-                          OPENAI_ANSWER_MODEL, RUNS_PER_QUESTION, WORKERS, default_platforms)
+                          OPENAI_ANSWER_MODEL, RUNS_PER_QUESTION, WHY_MODEL, WORKERS,
+                          default_platforms)
 from aivis.pipeline import ALL_PLATFORMS, run_check
 from aivis.profile import detect_company, prepare_check
 from aivis.site.crawl_check import recrawl_file
@@ -43,6 +45,9 @@ def parse_args():
     ap.add_argument("--restory", metavar="FILE",
                     help="run only the \"Your story\" comparison for a saved check, "
                          f"e.g. results/<id>.json, and save it into that file (one {STORY_MODEL} call)")
+    ap.add_argument("--rewhy", metavar="FILE",
+                    help="run only \"Why AI picks them\" for a saved check, e.g. results/<id>.json, "
+                         f"and save it into that file (one {WHY_MODEL} call)")
     ap.add_argument("--recrawl", metavar="FILE",
                     help="run only the \"Can AI read your site?\" check for a saved check, "
                          "e.g. results/<id>.json, and save it into that file (no AI calls)")
@@ -248,8 +253,57 @@ def print_story(st):
     if st.get("dropped_items"):
         print(f"\n({st['dropped_items']} item(s) dropped for having no valid snippet or page number)")
 
+def print_why(w):
+    if w.get("error"):
+        print(f"This part didn't run: {w['error']}")
+        return
+    if w.get("status") == "skipped":
+        print(f"Why AI picks them: skipped ({w['reason']})")
+        return
+    print(f"\n=== WHY AI PICKS THEM ({len(w['snippets'])} snippets, {w['model']}) ===")
+    for c in w["companies"]:
+        n, a = c["snippets"], c["answers_with_snippets"]
+        print(f"\n{c['name']}{' (you)' if c['is_us'] else ''}: {n} snippet{'' if n == 1 else 's'} "
+              f"from {a} answer{'' if a == 1 else 's'}")
+        for key, title in (("reason", "Reasons"), ("caution", "Cautions")):
+            found = c.get(key + "s") or []
+            print(f"  {title}:" + ("" if found else " (none backed by the answers)"))
+            for r in found:
+                print(f"  - {r[key]}  ({r['answers']} answer{'' if r['answers'] == 1 else 's'}; "
+                      f"{', '.join(r['snippets'])})")
+                print(f"      \"{r['quote']}\" [{r['quote_snippet']}]")
+    print("\nAI WARNS PEOPLE ABOUT YOU")
+    for x in w.get("our_cautions") or []:
+        print(f"  - {x['caution']}: \"{x['quote']}\" [{x['quote_snippet']}]")
+    if not w.get("our_cautions"):
+        print("  (nothing)")
+    print("\nTHEY HAVE, YOU DON'T")
+    for g in w["they_have_you_dont"] or []:
+        print(f"  - {g['reason']}  (from: "
+              + "; ".join(f"{f['company']}: {f['reason']}" for f in g["from"]) + ")")
+    if not w["they_have_you_dont"]:
+        print("  (none)")
+    t = w.get("our_tone")
+    print(f"\nYOUR TONE: {t['tone']}  \"{t['quote']}\" [{t['snippet']}]" if t
+          else "\nYOUR TONE: (not backed by a quote)")
+    items = (w.get("dropped") or {}).get("items") or []
+    print(f"\nDROPPED BY THE EVIDENCE CHECK ({len(items)})")
+    for it in items:
+        what = ", ".join(f"{k}: {v}" for k, v in it.items() if k not in ("kind", "why") and v not in (None, "", []))
+        print(f"  - {it['kind']}: {it['why']}" + (f"  ({what})" if what else ""))
+    if not items:
+        print("  (nothing)")
+
 def main():
     args = parse_args()
+    if args.rewhy:
+        path = args.rewhy
+        if not os.path.isfile(path):
+            raise SystemExit(f"No such file: {path}")
+        print(f"Finding why AI picks you and your top competitors, for {path}...")
+        print_why(rewhy_file(path))
+        print(f"\nSaved it into {path}")
+        return
     if args.restory:
         path = args.restory
         if not os.path.isfile(path):

@@ -66,6 +66,7 @@ def mark_stopped(data, reason):
 
 # The analyses that run after the answers: (key in the file, name, command that adds it).
 ANALYSES = (("analysis", "competitors", "--reanalyze"),
+            ("why", "why AI picks them", "--rewhy"),        # after: it reads the competitors
             ("sources_analysis", "sources", "--resources"),
             ("story", "story", "--restory"),
             ("crawl", "site check", "--recrawl"),

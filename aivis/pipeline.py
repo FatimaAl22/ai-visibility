@@ -12,6 +12,7 @@ from aivis.analysis.competitors import analyze_competitors
 from aivis.analysis.fixes import analyze_fixes
 from aivis.analysis.sources import analyze_sources
 from aivis.analysis.story import analyze_story
+from aivis.analysis.why import run_why
 from aivis import config
 from aivis.config import (ANTHROPIC_MODEL, CRAWL_MAX_SECONDS, CRAWL_TIMEOUT, DEADLINE,
                           EXCLUDED_COMPETITORS, GEMINI_MODEL, OPENAI_ANSWER_MODEL, OPENAI_MODEL,
@@ -431,6 +432,13 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
             except Exception as e:  # the check itself is still good without it
                 results["analysis"] = {"error": scrub_secrets(f"{type(e).__name__}: {e}")}
                 log.warning(f"*** Competitor analysis failed: {results['analysis']['error']}")
+        # Why AI picks them: needs the competitor analysis (skipped with a reason without it).
+        if not time_left():
+            results["why"] = {"error": f"didn't run: {out_of_time}"}
+        else:
+            results["why"] = run_why(results)
+            if results["why"].get("error"):
+                log.warning(f"*** Why AI picks them failed: {results['why']['error']}")
         try:
             results["sources_analysis"] = analyze_sources(results)
         except Exception as e:  # the check itself is still good without it

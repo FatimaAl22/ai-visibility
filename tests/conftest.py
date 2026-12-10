@@ -160,6 +160,8 @@ def full_check(saved_check):
     data["summary"] = summarize(data["records"], data["questions"], platforms,
                                       runs=1, workers=1)
     data["analysis"] = analyze_competitors(data, exclude=[])
+    # "Why AI picks them" needs a model call; here it is present but skipped (tests/test_why.py covers it).
+    data["why"] = {"status": "skipped", "reason": "not built in the test fixture"}
     data["sources_analysis"] = analyze_sources(data)
     data["fixes"] = analyze_fixes(data)
     return data

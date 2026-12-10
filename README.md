@@ -14,7 +14,8 @@ result is a report.
   recommends, Your fixes, Can AI read your site?, Where competitors get picked,
   Sites AI relied on, Did AI link to your website?, Every answer.
 - Still "Coming soon" (left out of the PDF): Why AI picks them, Check again, Ask AI
-  yourself.
+  yourself. For Why AI picks them, the analysis is built and saved in the check as
+  `why` (see `--rewhy` below); the report section isn't yet.
 
 The report is one self-contained HTML page with **Download PDF** and **Save score
 image** buttons.
@@ -108,6 +109,7 @@ These redo one part of a saved check and save it back into that file:
 |---|---|---|
 | `--reanalyze FILE` | Competitor analysis (Who AI recommends, Vs top competitor, Where competitors get picked) | None if the saved name grouping covers every name. Otherwise one call to group the new names |
 | `--regroup` | With `--reanalyze`: ask for a fresh name grouping instead of reusing the saved one | One |
+| `--rewhy FILE` | Why AI picks them: the reasons the answers give for recommending you and your top 3 competitors, and the cautions they give (what AI warns people about), each with an exact quote checked against the answers. Needs the competitor analysis (run `--reanalyze` first if it's missing) | One (`WHY_MODEL`) |
 | `--resources FILE` | Sites AI relied on, from the saved sources | None |
 | `--restory FILE` | Your story | One |
 | `--recrawl FILE` | Can AI read your site? (requests to the website only) | None |
@@ -138,6 +140,9 @@ All settings are in `aivis/config.py`:
 - **Runs, workers and the answer deadline:** `RUNS_PER_QUESTION`, `WORKERS`,
   `DEADLINE`.
 - **Questions and competitors:** `GENERATE_QUESTIONS`, `EXCLUDED_COMPETITORS`.
+- **Why AI picks them:** `WHY_MODEL` (the model for its one call), `WHY_COMPETITORS`
+  (top competitors compared), `WHY_MAX_SNIPPETS` (answer parts per company) and
+  `WHY_SNIPPET_CHARS`.
 - **Site reading and the site check:** `SITE_*` and `CRAWL_*`.
 - **Retries:** `RATE_LIMIT_*` and `GEMINI_RETRIES` / `GEMINI_RETRY_WAIT`.
 
@@ -147,7 +152,7 @@ The story model is `STORY_MODEL` in `aivis/analysis/story.py`.
 has one:
 - the client timeouts `OPENAI_TIMEOUT`, `GEMINI_TIMEOUT` and `ANTHROPIC_TIMEOUT`;
 - `BRANDS_TIME_LIMIT`, `DETECTION_TIME_LIMIT`, `REPAIR_TIME_LIMIT`,
-  `QUESTIONS_TIME_LIMIT`, `GROUPING_TIME_LIMIT`, `STORY_TIME_LIMIT`;
+  `QUESTIONS_TIME_LIMIT`, `GROUPING_TIME_LIMIT`, `STORY_TIME_LIMIT`, `WHY_TIME_LIMIT`;
 - `SITE_PAGE_TIME_LIMIT`, `SITE_READ_TIME_LIMIT`, `CRAWL_REQUEST_TIME_LIMIT`;
 - `CHECK_TIME_LIMIT` for the whole check (30 minutes).
 
@@ -202,6 +207,7 @@ aivis/                 the checker itself
     competitors.py     Who AI recommends / Vs top competitor / Where competitors get picked
     sources.py         Sites AI relied on / Did AI link to your website?
     story.py           Your story: what the site says against what the answers say
+    why.py             Why AI picks them: reasons for you and the top competitors, quotes checked
     fixes.py           Your fixes: up to five, from the saved check only
   pipeline.py          run_check: a whole check, step by step; ALL_PLATFORMS; the summary
   cli.py               the command line: options, questions to you, printing
@@ -222,7 +228,8 @@ tests/                 offline tests (see below)
   fixtures/            a small invented check (BrightPath), its website text, a detection reply
   report_dom.js        runs the report's script under Node.js and prints what a reader sees
   test_*.py            one file per area (website, brands, location, detection, analyses,
-                       report, web app, summary, failures, saving, offline guard)
+                       why AI picks them, report, web app, summary, failures, saving,
+                       offline guard)
 ```
 
 **Why `util.py` exists:** almost every module needs a few small things: the logger,

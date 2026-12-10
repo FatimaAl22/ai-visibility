@@ -206,9 +206,9 @@ def test_check_that_stops_halfway_keeps_its_answers(offline_check, results_dir):
     assert data["summary"]["answers_succeeded"] == 3
     assert storage.unfinished_text(data) == (
         "This check didn't finish (RuntimeError: boom): 3 of 8 answers were saved. The score uses "
-        "those 3. The analyses didn't run: competitors, sources, story, site check and fixes. "
-        "To add them: python check.py --reanalyze / --resources / --restory / --recrawl / --refixes "
-        "results/20261207-120000-brightpath-abc123.json")
+        "those 3. The analyses didn't run: competitors, why AI picks them, sources, story, site check "
+        "and fixes. To add them: python check.py --reanalyze / --rewhy / --resources / --restory / "
+        "--recrawl / --refixes results/20261207-120000-brightpath-abc123.json")
     assert leftovers(results_dir) == []
 
 
@@ -395,9 +395,9 @@ def test_web_check_that_stops_early_is_incomplete_not_failed(client, monkeypatch
     s = wait_for_state(client, check_id, "incomplete")
     assert s["message"] == (
         "This check didn't finish (the check hit its overall time limit): 11 of 18 answers were "
-        "saved. The score uses those 11. The analyses didn't run: competitors, sources, story, "
-        "site check and fixes. To add them: python check.py --reanalyze / --resources / --restory / "
-        "--recrawl / --refixes results/<id>.json")
+        "saved. The score uses those 11. The analyses didn't run: competitors, why AI picks them, "
+        "sources, story, site check and fixes. To add them: python check.py --reanalyze / --rewhy / "
+        "--resources / --restory / --recrawl / --refixes results/<id>.json")
     assert s["report_url"] == f"/report/{check_id}"
 
 
@@ -409,7 +409,7 @@ def _unfinished(full_check, **fields):
     """The BrightPath check saved early: its 4 answers, none of the analyses."""
     d = _with_status(full_check, id=ID, status="incomplete", stopped_because="the app stopped",
                      answers_planned=4)
-    for key in ("analysis", "sources_analysis", "story", "crawl", "fixes"):
+    for key in ("analysis", "why", "sources_analysis", "story", "crawl", "fixes"):
         d.pop(key, None)
     d.update(fields)
     return d
@@ -458,20 +458,26 @@ def test_app_shutdown_prints_nothing_when_no_check_is_running(monkeypatch, capsy
 def test_all_answers_in_but_no_analyses(full_check, tmp_path):
     d = _unfinished(full_check)
     line = ("This check didn't finish (the app stopped). All 4 answers were saved, but the analyses "
-            "didn't run: competitors, sources, story, site check and fixes. To add them: python "
-            "check.py --reanalyze / --resources / --restory / --recrawl / --refixes "
-            f"results/{ID}.json")
+            "didn't run: competitors, why AI picks them, sources, story, site check and fixes. To add "
+            "them: python check.py --reanalyze / --rewhy / --resources / --restory / --recrawl / "
+            f"--refixes results/{ID}.json")
     assert storage.unfinished_text(d) == line            # command line and web app
     lines = report_text(d, tmp_path)
-    assert lines[lines.index("Your score") + 1] == line  # the report says the same
+    # The report (report/script.js) has its own list and doesn't know "why" yet: it is
+    # added there with the "Why AI picks them" section. Until then it leaves "why" out.
+    report_line = ("This check didn't finish (the app stopped). All 4 answers were saved, but the "
+                   "analyses didn't run: competitors, sources, story, site check and fixes. To add "
+                   "them: python check.py --reanalyze / --resources / --restory / --recrawl / "
+                   f"--refixes results/{ID}.json")
+    assert lines[lines.index("Your score") + 1] == report_line
 
 
 def test_the_users_example_wording(full_check):
     d = _unfinished(full_check, crawl=CRAWL_OK)   # the site check had run
     assert storage.unfinished_text(d) == (
         "This check didn't finish (the app stopped). All 4 answers were saved, but the analyses "
-        "didn't run: competitors, sources, story and fixes. To add them: python check.py "
-        f"--reanalyze / --resources / --restory / --refixes results/{ID}.json")
+        "didn't run: competitors, why AI picks them, sources, story and fixes. To add them: python "
+        f"check.py --reanalyze / --rewhy / --resources / --restory / --refixes results/{ID}.json")
 
 
 def test_some_answers_and_one_analysis_missing(full_check):
