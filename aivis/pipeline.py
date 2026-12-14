@@ -36,6 +36,38 @@ ALL_PLATFORMS = {"openai": ("OpenAI", ask_openai),
 class AnswerTimedOut(Exception):
     pass
 
+class CantCheckAgain(ValueError):
+    """A saved check that can't be repeated (no questions, name or platforms saved)."""
+
+def again_setup(old):
+    """run_check() arguments that repeat a saved check with the same setup: the same
+    website, name, location, questions (and extra questions), platforms, OpenAI answer
+    model, runs and left-out companies. Nothing is detected or written again, so the
+    two results can be compared. The new check saves "previous_check": the old id."""
+    questions = [q for q in old.get("questions") or [] if isinstance(q, str) and q.strip()]
+    if not questions:
+        raise CantCheckAgain("This check has no questions saved, so it can't be repeated.")
+    prof = old.get("profile") or {}
+    if not old.get("website") or not old.get("brand") or not prof.get("match_names"):
+        raise CantCheckAgain("This check has no website or company name saved, "
+                             "so it can't be repeated.")
+    if not old.get("id"):
+        raise CantCheckAgain("This check has no id saved, so the new one couldn't point back to it.")
+    labels = list(old.get("models") or (old.get("summary") or {}).get("per_platform") or {})
+    by_label = {label: key for key, (label, _) in ALL_PLATFORMS.items()}
+    platforms = [by_label[l] for l in labels if l in by_label]
+    if not platforms:
+        raise CantCheckAgain("This check has no platforms saved, so it can't be repeated.")
+    runs = ((old.get("summary") or {}).get("runs_per_question")
+            or (old.get("analysis") or {}).get("runs_per_question") or RUNS_PER_QUESTION)
+    prepared = {"website": old["website"], "brand": old["brand"], "questions": questions,
+                "questions_source": old.get("questions_source") or "generated",
+                "profile": prof, "extra_questions": list(old.get("extra_questions") or []),
+                "warnings": []}
+    return {"website": old["website"], "prepared": prepared, "platforms": platforms,
+            "runs": int(runs), "openai_model": (old.get("models") or {}).get("OpenAI"),
+            "exclude": list(old.get("exclude") or []), "previous_check": old["id"]}
+
 # Checks running in this process: id -> a function that saves the check as
 # "incomplete" with a reason. Used when the program stops (stop_running_checks).
 _running = {}
@@ -230,7 +262,7 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
               workers=WORKERS, on_progress=None, *, openai_model=None,
               profile_only=False, prepared=None, check_id=None, deadline=DEADLINE,
               on_questions=None, on_answer=None, exclude=None, allow_fallback=True,
-              require_confirmed_location=False, company=None):
+              require_confirmed_location=False, company=None, previous_check=None):
     """Run a whole check and return the results dictionary (also saved to
     results/<id>.json, whose path is in results["file"]).
 
@@ -261,6 +293,8 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
     allow_fallback: False = raise QuestionsUnavailable instead of using questions.txt.
     require_confirmed_location: True = raise LocationUnconfirmed for an unconfirmed detected location.
     company:      a detect_company() result to reuse (the site isn't read or detected again).
+    previous_check: the id of the check this one repeats (see again_setup()), saved as
+                  "previous_check" so the report can say what changed.
     """
     started = time.time()
     check_id = check_id or new_check_id(website or "")
@@ -320,6 +354,8 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
         "records": [],
         "summary": None,
     }
+    if previous_check:
+        results["previous_check"] = previous_check
     if profile_only:
         return results
 

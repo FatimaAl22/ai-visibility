@@ -13,10 +13,20 @@ result is a report.
 - Built: Your score, What a customer saw, Vs top competitor, Your story, Who AI
   recommends, Your fixes, Why AI picks them, Can AI read your site?, Where
   competitors get picked, Sites AI relied on, Did AI link to your website?, Every
-  answer, Ask AI yourself (the questions asked, with your result, plus
+  answer, Check again, Ask AI yourself (the questions asked, with your result, plus
   `EXTRA_QUESTIONS` untested ones saved as `extra_questions`; each with Copy and
   links that open ChatGPT, Perplexity or Google with it filled in).
-- Still "Coming soon" (left out of the PDF): Check again.
+
+**Check again.** The report's **Check again now** button (or
+`python check.py --again results/<id>.json`) starts a new check of the same website
+with the same name, location, questions and platforms. Nothing is detected or written
+again, so the two results can be compared. The new check is saved with
+`"previous_check": "<old id>"`, and its Check again section shows what changed since
+then: the score (overall and per platform), who AI picks (the top 5 before and now),
+each question, and your next fix. Only answers that came back are compared. A finished
+check also shows "Check again in 7 days" (`CHECK_AGAIN_DAYS`) with an **Add to
+calendar** button that downloads an `.ics` file. There is no email and nothing runs in
+the background.
 
 The report is one self-contained HTML page with **Download PDF** and **Save score
 image** buttons.
@@ -103,6 +113,7 @@ Options (`python check.py --help` lists them):
 | `--deadline N` | Seconds to wait for one answer before it counts as "Didn't answer" (default 45) |
 | `--openai-model NAME` | Model for the OpenAI answers this run |
 | `--exclude NAME` | Leave a company out of the competitor analysis; repeat for several (also works with `--reanalyze`) |
+| `--again FILE` | Check the website of a saved check again with the same name, location, questions, platforms and runs, with no detection or question writing, and save it as a new check with `"previous_check"`. Can't be combined with `--runs`, `--platforms`, `--openai-model`, `--exclude` or `--profile-only` |
 
 These redo one part of a saved check and save it back into that file:
 
@@ -141,6 +152,7 @@ All settings are in `aivis/config.py`:
 - **Runs, workers and the answer deadline:** `RUNS_PER_QUESTION`, `WORKERS`,
   `DEADLINE`.
 - **Questions and competitors:** `GENERATE_QUESTIONS`, `EXTRA_QUESTIONS`, `EXCLUDED_COMPETITORS`.
+- **Check again:** `CHECK_AGAIN_DAYS` (the reminder's date, 7 days after the check).
 - **Why AI picks them:** `WHY_MODEL` (the model for its one call), `WHY_COMPETITORS`
   (top competitors compared), `WHY_MAX_SNIPPETS` (answer parts per company) and
   `WHY_SNIPPET_CHARS`.
@@ -210,7 +222,9 @@ aivis/                 the checker itself
     story.py           Your story: what the site says against what the answers say
     why.py             Why AI picks them: reasons for you and the top competitors, quotes checked
     fixes.py           Your fixes: up to five, from the saved check only
-  pipeline.py          run_check: a whole check, step by step; ALL_PLATFORMS; the summary
+  pipeline.py          run_check: a whole check, step by step; ALL_PLATFORMS; the summary;
+                       again_setup() for checking again with the same setup
+  again.py             Check again: what changed since the previous check, the .ics reminder
   cli.py               the command line: options, questions to you, printing
 
 web/
@@ -230,7 +244,7 @@ tests/                 offline tests (see below)
   report_dom.js        runs the report's script under Node.js and prints what a reader sees
   test_*.py            one file per area (website, brands, location, detection, analyses,
                        why AI picks them, report, web app, summary, failures, saving,
-                       offline guard)
+                       ask AI yourself, check again, offline guard)
 ```
 
 **Why `util.py` exists:** almost every module needs a few small things: the logger,

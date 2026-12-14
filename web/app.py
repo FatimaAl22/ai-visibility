@@ -30,7 +30,7 @@ _progress = {}
 _lock = threading.Lock()
 _slots = threading.BoundedSemaphore(MAX_RUNNING)
 
-ID_RE = re.compile(r"^\d{8}-\d{6}-[a-z0-9-]{1,63}-[0-9a-f]{6}$")
+ID_RE = storage.CHECK_ID_RE
 HOST_RE = re.compile(r"^(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 
 STAGE_WORDS = {
@@ -125,7 +125,9 @@ def _detect(check_id, website, name):
         _slots.release()
 
 
-def _run(check_id, website, name, location, runs, workers, exclude, company=None):
+def _run(check_id, website, name, location, runs, workers, exclude, company=None, again=None):
+    """Run one check in the background. again: pipeline.again_setup() for "Check again
+    now" (the same name, location, questions and platforms; nothing is detected)."""
     def on_progress(stage, done, total, platform, question):
         if stage == util.STAGE_CRAWL:  # runs alongside the other stages: its own line
             _set(check_id, site_check="done" if done else "running")
@@ -149,14 +151,19 @@ def _run(check_id, website, name, location, runs, workers, exclude, company=None
                 cell[record["run"] - 1] = pipeline.answer_label(record)
 
     try:
-        results = pipeline.run_check(website, name=name, location=location, runs=runs,
-                                     workers=workers, on_progress=on_progress, check_id=check_id,
-                                     on_questions=on_questions, on_answer=on_answer,
-                                     exclude=config.EXCLUDED_COMPETITORS + exclude,
+        if again:
+            setup = {k: v for k, v in again.items() if k != "website"}
+        else:
+            setup = dict(name=name, location=location, runs=runs,
+                         exclude=config.EXCLUDED_COMPETITORS + exclude,
+                         # an unconfirmed detected location stops the check
+                         require_confirmed_location=True,
+                         company=company)  # the site already read on confirmation
+        results = pipeline.run_check(website, workers=workers, on_progress=on_progress,
+                                     check_id=check_id, on_questions=on_questions,
+                                     on_answer=on_answer,
                                      allow_fallback=False,  # never questions.txt here
-                                     # an unconfirmed detected location stops the check
-                                     require_confirmed_location=True,
-                                     company=company)  # the site already read on confirmation
+                                     **setup)
         if storage.check_status(results) == "incomplete":
             _set_incomplete(check_id, results)
             return
@@ -262,6 +269,47 @@ def start():
         _slots.release()
         raise
     return redirect(url_for("progress", check_id=check_id), 303)
+
+
+@app.post("/again/<check_id>")
+def check_again(check_id):
+    """"Check again now" in a report: a new check of the same website with the same name,
+    location, questions and platforms (no detection, no new questions), saved with
+    "previous_check" so its report shows what changed."""
+    if not ID_RE.match(check_id):
+        abort(404)
+    old = _saved_check(check_id)
+    if old is None:
+        abort(404)
+    if storage.check_status(old) == "running":
+        return render_template("message.html", title="Still running",
+                               text="This check is still running. Check again once it has "
+                                    "finished."), 409
+    try:
+        setup = pipeline.again_setup(old)
+    except pipeline.CantCheckAgain as e:
+        return render_template("message.html", title="Can't check again", text=str(e)), 400
+    if not _slots.acquire(blocking=False):
+        return render_template("message.html", title="Busy",
+                               text=f"Busy: {MAX_RUNNING} checks are already running. "
+                                    "Try again in a minute."), 503
+    prof = setup["prepared"]["profile"]
+    new_id = storage.new_check_id(setup["website"])
+    quick = setup["runs"] == 1
+    with _lock:
+        _progress[new_id] = {"state": "running", "stage": "starting", "done": 0, "total": 0,
+                             "platform": None, "question": None, "website": setup["website"],
+                             "name": setup["prepared"]["brand"], "location": prof.get("location"),
+                             "quick": quick, "exclude": setup["exclude"], "started": time.time(),
+                             "previous_check": check_id}
+    try:
+        threading.Thread(target=_run, args=(new_id, setup["website"], None, None, setup["runs"],
+                                            QUICK_WORKERS if quick else config.WORKERS, []),
+                         kwargs={"again": setup}, daemon=True, name=f"check-{new_id}").start()
+    except Exception:
+        _slots.release()
+        raise
+    return redirect(url_for("progress", check_id=new_id), 303)
 
 
 def _confirm_page(check_id, p, error=None, status=200, name=None):
@@ -377,7 +425,10 @@ def report(check_id):
     data = _saved_check(check_id)
     if data is None:
         abort(404)
-    return build_report(data, home_link=url_for("home"))
+    can_again = storage.check_status(data) != "running"
+    return build_report(data, home_link=url_for("home"),
+                        again_url=url_for("check_again", check_id=check_id) if can_again else None,
+                        report_url=url_for("report", check_id=check_id, _external=True))
 
 
 @app.errorhandler(404)

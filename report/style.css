@@ -145,6 +145,24 @@
   .ask-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
   .ask-btn { padding: 4px 10px; font-size: 13px; }
 
+  /* Check again */
+  .again-intro { margin: 0; }
+  .again-title { margin: 0 0 4px; font-size: 16px; }
+  .again-dates { color: var(--muted); margin: 4px 0 0; overflow-wrap: anywhere; }
+  .again-block { margin-top: 18px; }
+  .again-sub { margin: 0 0 6px; font-size: 15px; }
+  .again-score { font-size: 22px; font-weight: 700; margin: 0; }
+  .again-score span { font-size: 15px; }
+  .again-same { color: var(--muted); }
+  .again-table { margin-top: 8px; }
+  .again-fix { margin: 0; overflow-wrap: anywhere; }
+  .again-reminder { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+  .again-when { margin: 0; }
+  .again-now { margin-top: 16px; }
+  .again-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 10px; }
+  .again-note { color: var(--muted); font-size: 13px; }
+  .again-cmd { color: var(--text); overflow-wrap: anywhere; }
+
   /* Sites AI relied on */
   ol.rank.small li { margin-bottom: 8px; padding: 4px 10px; }
   .src-pages { margin: 10px 0 0; padding-left: 20px; }
@@ -289,6 +307,7 @@
     .wrap { max-width: none; padding: 0; }
     nav.toc, .actions, .home-link, details summary { display: none !important; }
     .ask-actions { display: none !important; }   /* Ask AI yourself: questions and results only */
+    .again-actions { display: none !important; }   /* Check again: no buttons on paper */
     header { padding-top: 0; }
     header p, header a, .score .small, .tally .name, thead th,
     .bubble .who, details .answer h3, .soon, .empty { color: #555; }

@@ -173,7 +173,7 @@
                      recommends: buildRecommends, competitor: buildCompetitor, where: buildWhere,
                      readable: buildReadable, story: buildStory,
                      sources: buildSources, linked: buildLinked, fixes: buildFixes,
-                     why: buildWhy, ask: buildAsk };
+                     why: buildWhy, ask: buildAsk, again: buildAgain };
 
   const main = document.getElementById("sections");
   const track = document.getElementById("track");
@@ -1170,6 +1170,187 @@
             ["Ask Perplexity", "https://www.perplexity.ai/search?q="],
             ["Search Google", "https://www.google.com/search?q="]];
   }
+  // ---------- Check again ----------
+  // Built in Python (aivis/again.py): data.check_again = {comparison, reminder, command, again_url}.
+  function buildAgain(sec) {
+    const ca = data.check_again || {};
+    const panel = el("div", "panel");
+    sec.append(panel);
+    const c = ca.comparison;
+    if (c && c.missing) {
+      panel.append(el("p", "missing-line", `The previous check (${c.previous_check}) wasn't found in ` +
+        "the results folder, so we can't show what changed since then."));
+    } else if (c) {
+      againChanges(panel, c);
+    } else {
+      panel.append(el("p", "again-intro", "When you check again, the new check will be compared with " +
+        "this one: your score, who AI picks, each question and your next fix."));
+    }
+
+    const r = ca.reminder;
+    if (r) {
+      const box = el("div", "again-reminder");
+      box.append(el("h3", "again-title", `Check again in ${plural(r.days, "day")}`));
+      box.append(el("p", "again-when", r.overdue
+        ? `This check is more than ${plural(r.days, "day")} old, so it's a good time to check again. ` +
+          `The calendar reminder is for ${dayText(r.date)}.`
+        : `On ${dayText(r.date)}. AI answers change over time: checking again shows what moved.`));
+      const actions = el("div", "again-actions");
+      const cal = el("a", "btn", "Add to calendar");
+      cal.href = "data:text/calendar;charset=utf-8," + encodeURIComponent(r.ics);
+      cal.setAttribute("download", r.filename);
+      actions.append(cal);
+      box.append(actions);
+      panel.append(box);
+    }
+
+    if (status === "running") return;   // a check still running can't be repeated yet
+    const now = el("div", "again-now");
+    if (ca.again_url) {
+      const form = el("form", "again-actions");
+      form.method = "post";
+      form.action = ca.again_url;
+      const b = el("button", "btn", "Check again now");
+      b.type = "submit";
+      form.addEventListener("submit", () => { b.disabled = true; b.textContent = "Starting..."; });
+      form.append(b, el("span", "again-note",
+        "Same name, location, questions and platforms, so the two checks can be compared."));
+      now.append(form);
+    } else if (ca.command) {
+      const p = el("p", "again-note", "To check again with the same name, location, questions and platforms, run: ");
+      p.append(el("code", "again-cmd", ca.command));
+      now.append(p);
+    }
+    panel.append(now);
+  }
+
+  // "December 22, 2026" from "2026-12-22" or "2026-12-22T10:30:00" (read as a local date).
+  function dayText(iso) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || ""));
+    if (!m) return String(iso || "an unknown date");
+    const months = ["January", "February", "March", "April", "May", "June", "July", "August",
+                    "September", "October", "November", "December"];
+    return `${months[+m[2] - 1]} ${+m[3]}, ${m[1]}`;
+  }
+  // "40% (2 of 5)", or "no answers" / "not asked".
+  function againCount(t) {
+    if (!t) return "not asked";
+    return t.answers ? `${t.percent}% (${t.named} of ${t.answers})` : "no answers";
+  }
+  function againPoints(change) {
+    if (change === null || change === undefined) return ["", ""];
+    if (!change) return ["no change", ""];
+    return [`${change > 0 ? "+" : ""}${change} points`, change > 0 ? "named" : "notnamed"];
+  }
+  function againTable(head, rows) {
+    const wrap = el("div", "scroll-x");
+    const t = el("table", "again-table");
+    const thead = el("thead"), tr = el("tr");
+    for (const h of head) tr.append(el("th", null, h));
+    thead.append(tr);
+    const tbody = el("tbody");
+    for (const row of rows) {
+      const r = el("tr", "q");
+      for (const [text, cls] of row) r.append(el("td", cls || null, text));
+      tbody.append(r);
+    }
+    t.append(thead, tbody);
+    wrap.append(t);
+    return wrap;
+  }
+
+  function againChanges(panel, c) {
+    panel.append(el("h3", "again-title", `What changed since ${dayText(c.previous_date)}`));
+    panel.append(el("p", "again-dates",
+      `Previous check: ${dayText(c.previous_date)}. This check: ${dayText(c.date)}.`));
+    for (const n of c.notes || []) panel.append(el("p", "missing-line", n));
+
+    // The score, before -> now, and per platform.
+    const sc = c.score;
+    const score = el("div", "again-block");
+    score.append(el("h4", "again-sub", "Your score"));
+    const line = el("p", "again-score");
+    const pct = t => (t.answers ? `${t.percent}%` : "no answers");
+    line.append(`${pct(sc.before)} → ${pct(sc.now)}`);
+    const [pts, cls] = againPoints(sc.change);
+    if (pts) line.append(" ", el("span", cls || "again-same", `(${pts})`));
+    score.append(line);
+    score.append(el("p", "again-dates",
+      `Named in ${sc.before.answers ? `${sc.before.named} of ${plural(sc.before.answers, "answer")}` : "no answers"} ` +
+      `before, ${sc.now.answers ? `${sc.now.named} of ${plural(sc.now.answers, "answer")}` : "no answers"} now.`));
+    if ((c.per_platform || []).length) {
+      score.append(againTable(["Platform", "Before", "Now", "Change"], c.per_platform.map(p => {
+        const [pp, pc] = againPoints(p.change);
+        return [[p.platform], [againCount(p.before)], [againCount(p.now)], [pp || "-", pc]];
+      })));
+    }
+    panel.append(score);
+
+    // Who AI picks: the top competitors before vs now.
+    const comp = c.competitors || {};
+    const who = el("div", "again-block");
+    who.append(el("h4", "again-sub", "Who AI picks"));
+    if (!comp.available) {
+      const which = (comp.missing || []).map(w => (w === "this" ? "this check" : "the previous check"));
+      who.append(el("p", "soon", `The competitor comparison isn't available for ${which.join(" or ") || "one of the checks"}.`));
+    } else if (!comp.now.length && !comp.dropped.length) {
+      who.append(el("p", "soon", "AI named no other companies in either check."));
+    } else {
+      const named = (n, a) => (a ? `${n} of ${a}` : "no answers");
+      if (comp.now.length) {
+        who.append(againTable(["Now", "Company", "Named now", "Before"], comp.now.map(r => {
+          const before = r.change === "new"
+            ? [r.before_rank ? `New in the top ${comp.top} (was #${r.before_rank})` : `New in the top ${comp.top}`]
+            : r.change === "same" ? [`Same place (${named(r.before_named, r.before_answers)})`]
+            : [`${r.change === "up" ? "Up" : "Down"} from #${r.before_rank} (${named(r.before_named, r.before_answers)})`];
+          return [[`#${r.rank}`], [r.name], [named(r.named, r.answers)], before];
+        })));
+      }
+      if (comp.dropped.length) {
+        const p = el("p", "again-dates", `Dropped out of the top ${comp.top}: `);
+        p.append(comp.dropped.map(d => `${d.name} (was #${d.before_rank}, ` +
+          (d.rank ? `now #${d.rank})` : "not named now)")).join("; "));
+        who.append(p);
+      }
+    }
+    panel.append(who);
+
+    // Per question: named before vs now (answers that came back only).
+    if ((c.questions || []).length) {
+      const qs = el("div", "again-block");
+      qs.append(el("h4", "again-sub", "Each question"));
+      const cell = t => (!t ? ["Not asked", "again-same"]
+        : !t.answers ? ["No answers came back", "noanswer"]
+        : t.named ? [`Named in ${t.named} of ${t.answers}`, "named"]
+        : [`Not named (0 of ${t.answers})`, "notnamed"]);
+      qs.append(againTable(["Question", "Before", "Now"], c.questions.map(q => [[q.question], cell(q.before), cell(q.now)])));
+      panel.append(qs);
+    }
+
+    // Your next fix: the first fix now, and whether last time's first fix is still there.
+    const fx = c.fixes || {};
+    const fix = el("div", "again-block");
+    fix.append(el("h4", "again-sub", "Your next fix"));
+    if (fx.now_first) {
+      const p = el("p", "again-fix");
+      p.append(el("strong", null, fx.now_first.title));
+      if (fx.now_first.sentence) p.append(" " + fx.now_first.sentence);
+      fix.append(p);
+    } else {
+      fix.append(el("p", "soon", fx.now_available ? "This check has no fixes." : "This check has no fixes saved."));
+    }
+    const b = fx.before_first;
+    if (b) {
+      const said = b.status === "first" ? "is still your first fix."
+        : b.status === "listed" ? `is still on the list (now #${b.now_position}).`
+        : "is no longer on the list.";
+      fix.append(el("p", "again-dates", `Last time's first fix, "${b.title}", ${said}`));
+    } else {
+      fix.append(el("p", "again-dates", "The previous check had no fixes."));
+    }
+    panel.append(fix);
+  }
+
   function buildAsk(sec) {
     const panel = el("div", "panel");
     sec.append(panel);

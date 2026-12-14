@@ -13,10 +13,11 @@ from aivis.analysis.why import rewhy_file
 from aivis.config import (ANTHROPIC_MODEL, DEADLINE, EXCLUDED_COMPETITORS, GEMINI_MODEL, HERE,
                           OPENAI_ANSWER_MODEL, RUNS_PER_QUESTION, WHY_MODEL, WORKERS,
                           default_platforms)
-from aivis.pipeline import ALL_PLATFORMS, run_check
+from aivis.again import comparison_for
+from aivis.pipeline import ALL_PLATFORMS, again_setup, run_check
 from aivis.profile import detect_company, prepare_check
 from aivis.site.crawl_check import recrawl_file
-from aivis.storage import save_results, unfinished_text
+from aivis.storage import load_results, save_results, unfinished_text
 from aivis.util import (STAGE_ANALYZING, STAGE_ANSWER, STAGE_ASKING, STAGE_CRAWL,
                         STAGE_DETECTING, STAGE_QUESTIONS, STAGE_READING, STAGE_SAVING,
                         STAGE_STORY, domain_stem, log, normalize_website)
@@ -57,6 +58,10 @@ def parse_args():
     ap.add_argument("--refixes", metavar="FILE",
                     help="rebuild \"Your fixes\" for a saved check, e.g. results/<id>.json, "
                          "from its saved data, and save them into that file (no AI calls)")
+    ap.add_argument("--again", metavar="FILE",
+                    help="check the website of a saved check, e.g. results/<id>.json, again with the "
+                         "same name, location, questions and platforms (nothing is detected or "
+                         "written again), so the two can be compared; saved as a new check")
     ap.add_argument("--deadline", type=int, metavar="N",
                     help=f"seconds to wait for one answer before recording it as "
                          f"\"Didn't answer\" (default {DEADLINE})")
@@ -64,6 +69,10 @@ def parse_args():
                     help="comma-separated platforms to run, e.g. openai or openai,anthropic "
                          "(default: OpenAI plus whatever USE_GEMINI / USE_ANTHROPIC turn on)")
     args = ap.parse_args()
+    if args.again and (args.runs or args.platforms or args.openai_model or args.profile_only
+                       or args.exclude):
+        ap.error("--again repeats the saved setup: it can't be used with --runs, --platforms, "
+                 "--openai-model, --exclude or --profile-only")
     if args.runs is not None and args.runs < 1:
         ap.error("--runs must be 1 or more")
     if args.workers is not None and args.workers < 1:
@@ -294,6 +303,26 @@ def print_why(w):
     if not items:
         print("  (nothing)")
 
+def print_changes(results):
+    """After --again: the score before and now (the report shows the rest)."""
+    c = comparison_for(results)
+    print(f"\n=== CHANGES SINCE {results.get('previous_check')} ===")
+    if not c or c.get("missing"):
+        print("The previous check's file wasn't found in the results folder, so there is "
+              "nothing to compare with.")
+        return
+    def pct(t):
+        return f"{t['percent']:g}% ({t['named']} of {t['answers']})" if t["answers"] else "no answers"
+    sc = c["score"]
+    print(f"Score: {pct(sc['before'])} -> {pct(sc['now'])}"
+          + ("" if sc["change"] is None else " (no change)" if not sc["change"]
+             else f" ({sc['change']:+g} points)"))
+    for note in c["notes"]:
+        print(f"  {note}")
+    print("Build the report (python -m report) to see who AI picks, each question and your "
+          "next fix, before and now.")
+
+
 def main():
     args = parse_args()
     if args.rewhy:
@@ -353,7 +382,6 @@ def main():
     workers = args.workers or WORKERS
     deadline = args.deadline or DEADLINE
     platforms = args.platforms or default_platforms()
-    answer_model = args.openai_model or OPENAI_ANSWER_MODEL
     started = time.time()
     # Retry notes and skipped pages from the check, shown as plain lines.
     # Only this tool's own logger, so the SDKs' HTTP request logs stay hidden.
@@ -373,7 +401,7 @@ def main():
 
     def show_progress(stage, done, total, platform, question):
         if stage == STAGE_READING:
-            print(f"\nReading {website}...")
+            print("\nReading the website...")
         elif stage == STAGE_DETECTING:
             print("Detecting the company's name and location (OpenAI web search)...")
         elif stage == STAGE_QUESTIONS:
@@ -391,6 +419,28 @@ def main():
             print("Comparing your story...")
         elif stage == STAGE_SAVING:
             print("Saving...")
+
+    if args.again:
+        path = args.again
+        if not os.path.isfile(path):
+            raise SystemExit(f"No such file: {path}")
+        try:
+            setup = again_setup(load_results(path))
+        except (ValueError, KeyError) as e:   # CantCheckAgain, or not a check's JSON
+            raise SystemExit(f"Can't check {path} again: {e}")
+        prep = setup["prepared"]
+        print(f"Checking {setup['website']} again, with the same setup as {setup['previous_check']}:")
+        print(f"Name:      {prep['brand']}")
+        print(f"Location:  {prep['profile'].get('location') or '(empty)'}")
+        print(f"Platforms: {', '.join(ALL_PLATFORMS[k][0] for k in setup['platforms'])}")
+        print(f"Questions ({len(prep['questions'])}):")
+        for i, q in enumerate(prep["questions"], 1):
+            print(f"{i}. {q}")
+        run_and_print(setup["website"], prep["brand"], prep["profile"].get("location"), prep,
+                      setup["platforms"], setup["runs"], workers, deadline,
+                      setup["openai_model"], setup["exclude"], show_progress, started,
+                      previous_check=setup["previous_check"])
+        return
 
     # The website is the only required input; keep just the host name.
     website = normalize_website(ask("Brand website (e.g. example.com): "))
@@ -493,6 +543,15 @@ def main():
         print("\n--profile-only: stopping before the check. No AI platform was asked.")
         return
 
+    run_and_print(website, brand, location, prep, platforms, runs, workers, deadline,
+                  args.openai_model, EXCLUDED_COMPETITORS + args.exclude, show_progress, started)
+
+
+def run_and_print(website, brand, location, prep, platforms, runs, workers, deadline,
+                  openai_model, exclude, show_progress, started, previous_check=None):
+    """Run the check (prep: the prepared profile and questions) and print the results.
+    previous_check: the id of the check this one repeats (--again)."""
+    answer_model = openai_model or OPENAI_ANSWER_MODEL
     labels = [ALL_PLATFORMS[k][0] for k in platforms]
     models = {"OpenAI": answer_model, "Gemini": GEMINI_MODEL, "Anthropic": ANTHROPIC_MODEL}
     print(f"\nPlatforms: {', '.join(f'{n} ({models[n]})' for n in labels)}"
@@ -502,8 +561,8 @@ def main():
     try:
         results = run_check(website, brand, location, runs=runs, platforms=platforms,
                             workers=workers, on_progress=show_progress,
-                            openai_model=args.openai_model, prepared=prep, deadline=deadline,
-                            exclude=EXCLUDED_COMPETITORS + args.exclude)
+                            openai_model=openai_model, prepared=prep, deadline=deadline,
+                            exclude=exclude, previous_check=previous_check)
     except KeyboardInterrupt:
         # run_check has already saved the answers so far as "incomplete" (the line above).
         print("\nStopped. The answers so far are saved, marked \"incomplete\". Answers already "
@@ -585,6 +644,8 @@ def main():
     print_crawl(results.get("crawl") or {"error": "missing"})
     print_story(results.get("story") or {"error": "missing"})
     print_fixes(results.get("fixes") or [])
+    if previous_check:
+        print_changes(results)
 
     # The latest check is also written to results.json, as before.
     latest = save_results(results, os.path.join(HERE, "results.json"))

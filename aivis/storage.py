@@ -10,6 +10,9 @@ from datetime import datetime
 from aivis import config
 from aivis.util import domain_stem, normalize_website
 
+# A check id as new_check_id() makes it (also the only file names read as previous checks).
+CHECK_ID_RE = re.compile(r"^\d{8}-\d{6}-[a-z0-9-]{1,63}-[0-9a-f]{6}$")
+
 def new_check_id(website):
     """Unique and sortable, e.g. 20261202-153012-example-3f9a1c."""
     stem = re.sub(r"[^a-z0-9-]", "", domain_stem(normalize_website(website))) or "site"

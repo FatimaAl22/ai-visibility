@@ -17,6 +17,8 @@ GENERATE_QUESTIONS = True  # build questions from the brand's website; False = u
 # Extra questions for people to try themselves (the report's "Ask AI yourself"), written
 # in the same call as the questions and checked by the same rules. Never asked to the platforms.
 EXTRA_QUESTIONS = 4
+# "Check again": the report's reminder is for this many days after the check.
+CHECK_AGAIN_DAYS = 7
 # Companies to leave out of the competitor analysis (e.g. a partner), matched
 # without regard to case against each company's name and its merged variants.
 # --exclude "Name" adds to this for one run (or one --reanalyze).
