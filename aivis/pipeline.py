@@ -309,6 +309,8 @@ def run_check(website, name=None, location=None, runs=RUNS_PER_QUESTION, platfor
         # match_names, and (if generated) summary, category, questions, pages_read
         "profile": prep["profile"],
         "questions": questions,
+        # For people to try themselves ("Ask AI yourself"); never asked to the platforms.
+        "extra_questions": list(prep.get("extra_questions") or []),
         "warnings": prep["warnings"],
         "date": datetime.now().isoformat(timespec="seconds"),
         "models": {label: platform_models.get(label) for label, _ in chosen},  # answer model per platform

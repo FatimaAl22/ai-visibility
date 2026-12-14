@@ -470,6 +470,11 @@ def generate_profile(website, brand, location=None, attempts=2, site=None):
     else:
         messages.append({"role": "system", "content":
             'The company\'s location is unknown: set "location" to null.'})
+    extra_n = max(0, int(config.EXTRA_QUESTIONS or 0))
+    if extra_n:
+        messages.append({"role": "system", "content":
+            f'Also add "extra_questions": exactly {extra_n} more questions for people to try '
+            'themselves, following every rule for "questions" and different from them.'})
     messages.append({"role": "user", "content": text})
 
     banned = {brand.lower(), website.lower(), website.lower().removeprefix("www.").split(".")[0]}
@@ -521,8 +526,33 @@ def generate_profile(website, brand, location=None, attempts=2, site=None):
         "location": loc,
         "category": p.get("category"),
         "questions": qs,
+        "extra_questions": extra_questions(p.get("extra_questions"), qs, loc, names, extra_n),
         "pages_read": pages,
     }
+
+def extra_questions(raw, asked, location, names, limit):
+    """The extra questions that pass the same checks as the asked ones (and repeat
+    none of them), at most limit. An extra that breaks a rule is left out; never
+    a reason to ask the model again. Not a list: none."""
+    if not isinstance(raw, list) or limit <= 0:
+        return []
+    seen = {q.lower() for q in asked}
+    kept = []
+    for q in raw:
+        if not isinstance(q, str) or not q.strip():
+            continue
+        q = " ".join(q.split())
+        found = _question_problems(q, location)
+        if any(b and b in q.lower() for b in names):
+            found.append("mentions the company")
+        if q.lower() in seen:
+            found.append("repeats another question")
+        if found:
+            log.info(f'  (extra question left out: "{q}": {", ".join(found)})')
+            continue
+        seen.add(q.lower())
+        kept.append(q)
+    return kept[:limit]
 
 def _same_page(a, b):
     """The same page, ignoring http/https, www. and a trailing slash."""
@@ -712,6 +742,8 @@ def prepare_check(website, name=None, location=None, company=None, on_progress=N
             warnings.append(f"Couldn't generate questions: {e}. Using questions.txt.")
     if not generated and not allow_fallback:
         raise QuestionsUnavailable(scrub_secrets(warnings[-1] if warnings else "no questions"))
+    # Extra questions: only with generated questions (questions.txt has none).
+    extras = (generated or {}).pop("extra_questions", None) or []
     profile = {**(generated or {"pages_read": site[1] if site else []}), **profile}
 
     if generated:
@@ -723,4 +755,5 @@ def prepare_check(website, name=None, location=None, company=None, on_progress=N
 
     return {"website": website, "brand": brand, "location": location, "profile": profile,
             "questions": questions, "questions_source": questions_source,
+            "extra_questions": extras,
             "warnings": [scrub_secrets(w) for w in warnings]}

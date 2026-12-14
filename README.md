@@ -11,11 +11,12 @@ result is a report.
 **Report sections**
 
 - Built: Your score, What a customer saw, Vs top competitor, Your story, Who AI
-  recommends, Your fixes, Can AI read your site?, Where competitors get picked,
-  Sites AI relied on, Did AI link to your website?, Every answer.
-- Still "Coming soon" (left out of the PDF): Why AI picks them, Check again, Ask AI
-  yourself. For Why AI picks them, the analysis is built and saved in the check as
-  `why` (see `--rewhy` below); the report section isn't yet.
+  recommends, Your fixes, Why AI picks them, Can AI read your site?, Where
+  competitors get picked, Sites AI relied on, Did AI link to your website?, Every
+  answer, Ask AI yourself (the questions asked, with your result, plus
+  `EXTRA_QUESTIONS` untested ones saved as `extra_questions`; each with Copy and
+  links that open ChatGPT, Perplexity or Google with it filled in).
+- Still "Coming soon" (left out of the PDF): Check again.
 
 The report is one self-contained HTML page with **Download PDF** and **Save score
 image** buttons.
@@ -139,7 +140,7 @@ All settings are in `aivis/config.py`:
 - **Which platforms run:** `USE_GEMINI`, `USE_ANTHROPIC`.
 - **Runs, workers and the answer deadline:** `RUNS_PER_QUESTION`, `WORKERS`,
   `DEADLINE`.
-- **Questions and competitors:** `GENERATE_QUESTIONS`, `EXCLUDED_COMPETITORS`.
+- **Questions and competitors:** `GENERATE_QUESTIONS`, `EXTRA_QUESTIONS`, `EXCLUDED_COMPETITORS`.
 - **Why AI picks them:** `WHY_MODEL` (the model for its one call), `WHY_COMPETITORS`
   (top competitors compared), `WHY_MAX_SNIPPETS` (answer parts per company) and
   `WHY_SNIPPET_CHARS`.

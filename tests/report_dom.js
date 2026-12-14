@@ -106,6 +106,18 @@ const context = {
 vm.createContext(context);
 for (const code of scripts) vm.runInContext(code, context);
 
+// --links: every link the script built, as JSON [href, target, rel] (tests/test_ask.py).
+if (process.argv.includes("--links")) {
+  const out = [];
+  const walk = n => { for (const c of n.children) if (typeof c === "object") {
+    if (c.tag === "a" && typeof c.href === "string") out.push([c.href, c.target, c.rel]);
+    walk(c);
+  } };
+  walk(document.getElementById("sections"));
+  process.stdout.write(JSON.stringify(out));
+  process.exit(0);
+}
+
 const lines = document.getElementById("sections").textContent
   .split("\n").map(l => l.replace(/\s+/g, " ").trim()).filter(Boolean);
 process.stdout.write(lines.join("\n"));

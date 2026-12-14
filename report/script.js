@@ -173,7 +173,7 @@
                      recommends: buildRecommends, competitor: buildCompetitor, where: buildWhere,
                      readable: buildReadable, story: buildStory,
                      sources: buildSources, linked: buildLinked, fixes: buildFixes,
-                     why: buildWhy };
+                     why: buildWhy, ask: buildAsk };
 
   const main = document.getElementById("sections");
   const track = document.getElementById("track");
@@ -1159,6 +1159,86 @@
     q.append(el("div", null, `“${quote || ""}”`));
     if (s) q.append(el("div", "cell-note", `${s.platform}, asked “${s.question}”`));
     return q;
+  }
+
+  // ---------- Ask AI yourself ----------
+  // The questions we asked (with our result) and the extra ones (never asked), each
+  // with a Copy button and links that open it already filled in.
+  // (A function, not a const: the sections are built before this point runs.)
+  function askLinks() {
+    return [["Ask ChatGPT", "https://chatgpt.com/?q="],
+            ["Ask Perplexity", "https://www.perplexity.ai/search?q="],
+            ["Search Google", "https://www.google.com/search?q="]];
+  }
+  function buildAsk(sec) {
+    const panel = el("div", "panel");
+    sec.append(panel);
+    panel.append(el("p", "ask-intro", "Paste these into ChatGPT, Gemini, Claude or Google and see who comes up. " +
+      "ChatGPT, Perplexity and Google open with the question filled in."));
+    const perQ = Object.fromEntries(((s && s.per_question) || []).map(q => [q.question, q]));
+    const asked = data.questions || [];
+    if (asked.length) {
+      panel.append(el("h3", "ask-title", "The questions we asked"));
+      const ul = el("ul", "ask-list");
+      for (const q of asked) {
+        const r = perQ[q];
+        let res;
+        if (!r) res = "We asked this, but no result was saved for it";
+        else if (!r.answers) res = "We tested this: no answers came back";
+        else {
+          const gone = (r.failed || 0) + (r.timed_out || 0);
+          res = `We tested this: you were named in ${r.named} of ${plural(r.answers, "answer")}` +
+            (gone ? ` (${gone} didn't come back)` : "");
+        }
+        ul.append(askItem(q, res, r && r.answers ? (r.named ? "named" : "notnamed") : "noanswer"));
+      }
+      panel.append(ul);
+    }
+    const extra = Array.isArray(data.extra_questions) ? data.extra_questions.filter(q => typeof q === "string" && q.trim()) : [];
+    if (extra.length) {
+      panel.append(el("h3", "ask-title", "More questions to try"));
+      const ul = el("ul", "ask-list");
+      for (const q of extra) ul.append(askItem(q, "Not tested yet", "ask-untested"));
+      panel.append(ul);
+    }
+    if (!asked.length && !extra.length) panel.append(el("p", "soon", "This check has no questions saved."));
+  }
+  function askItem(q, result, cls) {
+    const li = el("li", "ask-item");
+    const text = el("div", "ask-q", q);
+    li.append(text, el("div", "ask-result " + cls, result));
+    const actions = el("div", "ask-actions");
+    const copy = el("button", "btn ask-btn", "Copy");
+    copy.type = "button";
+    copy.addEventListener("click", () => copyQuestion(q, text, copy));
+    actions.append(copy);
+    for (const [label, base] of askLinks()) {
+      const a = el("a", "btn ask-btn", label);
+      a.href = base + encodeURIComponent(q);
+      a.target = "_blank"; a.rel = "noopener noreferrer";
+      actions.append(a);
+    }
+    li.append(actions);
+    return li;
+  }
+  function copyQuestion(q, textEl, btn) {
+    const said = msg => {
+      btn.textContent = msg;
+      setTimeout(() => (btn.textContent = "Copy"), 2000);
+    };
+    // Fallback: select the question on the page (and try the old copy command).
+    const selectIt = () => {
+      try {
+        const range = document.createRange();
+        range.selectNodeContents(textEl);
+        const sel = window.getSelection();
+        sel.removeAllRanges(); sel.addRange(range);
+        said(document.execCommand && document.execCommand("copy") ? "Copied" : "Selected: press Ctrl+C");
+      } catch (_) { said("Select the text to copy it"); }
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText)
+      navigator.clipboard.writeText(q).then(() => said("Copied"), selectIt);
+    else selectIt();
   }
 
   function buildReadable(sec) {
